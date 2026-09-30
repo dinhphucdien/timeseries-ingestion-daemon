@@ -131,5 +131,5 @@ def test_column_name_clashing_with_a_reserved_key_is_rejected(entry):
     """`block`/`timestamp`/`names` share the returned dict with feature names;
     a future indicator called `block` would silently shadow the matrix."""
     entry["names"] = ("block",) + tuple(entry["names"][1:])
-    with pytest.raises(ValueError, match="trùng khoá dành riêng"):
+    with pytest.raises(ValueError, match="conflict with reserved"):
         to_torch(entry)

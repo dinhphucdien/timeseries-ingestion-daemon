@@ -114,7 +114,7 @@ def run(query=None) -> dict:
                     )
 
     if not result:
-        logger.warning("Không có block nào để tính feature. Fetch dữ liệu trước.")
+        logger.warning("No blocks available for feature computation. Fetch data first.")
     return result
 
 
@@ -171,7 +171,7 @@ def to_torch(entry: dict, device=None) -> dict:
     reserved = {"names", "block", "timestamp"}
     clash = reserved.intersection(names)
     if clash:
-        raise ValueError(f"Tên cột trùng khoá dành riêng của to_torch(): {sorted(clash)}")
+        raise ValueError(f"Column names conflict with reserved to_torch() keys: {sorted(clash)}")
 
     out: dict = {"names": names, "block": torch.from_numpy(feat)}
     out["timestamp"] = torch.from_numpy(entry["timestamp"])

@@ -21,13 +21,13 @@ if not logger.handlers:
     logger.addHandler(console_handler)
 
 # ── Constants module level ─────────────────────────────────────────────────────
-# Threshold phân biệt seconds vs milliseconds timestamp
-# ts < 1e10 → seconds (năm ~2286 nếu là ms), ts >= 1e10 → milliseconds
+# Threshold distinguishing second- from millisecond-based timestamps.
+# ts < 1e10 => seconds (or milliseconds up to ~2286); ts >= 1e10 => milliseconds.
 _TS_SECONDS_THRESHOLD = 10_000_000_000
 
-# ── Pre-build variant lookup 1 lần lúc module load ────────────────────────────
-# Structure: {symbol_upper: [variant1, variant2, ...]} — chỉ active variants
-# Tránh 3 vòng lặp lồng Python mỗi lần _find_exchange_symbol gọi
+# ── Pre-build the variant lookup once when the module loads ──────────────────
+# Structure: {symbol_upper: [variant1, variant2, ...]} — active variants only.
+# Avoid three nested Python loops on every _find_exchange_symbol call.
 def _build_variant_lookup() -> dict[str, list[str]]:
     lookup: dict[str, list[str]] = {}
     for market_data in SYMBOLS_CONFIG["market"].values():
@@ -39,12 +39,12 @@ def _build_variant_lookup() -> dict[str, list[str]]:
             for sym_name, sym_info in sc_data["symbols"].items():
                 if not sym_info.get("active", False):
                     continue
-                # Active variants từ config — giữ đúng case vì exchange cần
+                # Active variants from config — preserve case because the exchange may require it.
                 active_variants: list[str] = [
                     v for v, vd in sym_info.get("variants", {}).items()
                     if isinstance(vd, dict) and vd.get("active", True)
                 ]
-                # Thêm upper + lower của từng variant — tùy exchange cần case nào
+                # Add uppercase and lowercase forms of each variant; exchanges may require either case.
                 extras: list[str] = []
                 for v in active_variants:
                     u, l = v.upper(), v.lower()
@@ -53,15 +53,15 @@ def _build_variant_lookup() -> dict[str, list[str]]:
                     if l not in active_variants:
                         extras.append(l)
                 active_variants.extend(extras)
-                # Dedup giữ thứ tự — dict.fromkeys C-level
+                # Deduplicate while preserving order — dict.fromkeys is C-level.
                 lookup[sym_name.upper()] = list(dict.fromkeys(active_variants))
     return lookup
 
-# Lookup build 1 lần — tra O(1) thay vì O(n) loop mỗi lần gọi
+# Build the lookup once — O(1) lookup instead of an O(n) loop on every call.
 _VARIANT_LOOKUP: dict[str, list[str]] = _build_variant_lookup()
 
-# ── Pre-build exchange format cache 1 lần ─────────────────────────────────────
-# Tránh .get() chain lặp lại mỗi lần normalize_timestamp / format_timeframe
+# ── Pre-build the exchange format cache once ─────────────────────────────────
+# Avoid repeating the .get() chain in every normalize_timestamp/format_timeframe call.
 _EXCHANGE_FORMAT: dict[str, dict] = {
     name: cfg.get("format", {})
     for name, cfg in EXCHANGE_CONFIGS.items()
@@ -74,7 +74,7 @@ _EXCHANGE_TS_FORMAT: dict[str, str] = {
     name: cfg.get("timestamp_format", "milliseconds")
     for name, cfg in EXCHANGE_CONFIGS.items()
 }
-# Reuse _EXCHANGE_FORMAT đã computed — không .get("format", {}) lại
+# Reuse the computed _EXCHANGE_FORMAT; do not call .get("format", {}) again.
 _EXCHANGE_TS_MULTIPLIER: dict[str, int] = {
     name: _EXCHANGE_FORMAT[name].get("timestamp_multiplier", 1)
     for name in EXCHANGE_CONFIGS
@@ -93,12 +93,12 @@ class ExchangeFormatter:
     @staticmethod
     def format_timeframe(timeframe: str, exchange: str) -> str:
         """
-        Convert tên timeframe sang format exchange yêu cầu.
-        Dùng pre-cached _EXCHANGE_TF_FORMAT — không .get() chain lại.
+        Convert the timeframe name to the format required by the exchange.
+        Use the pre-cached _EXCHANGE_TF_FORMAT; do not repeat the .get() chain.
         """
         tf_config = TIMEFRAMES.get(timeframe)
         if not tf_config:
-            logger.warning(f"Không tìm thấy cấu hình cho timeframe {timeframe}")
+            logger.warning(f"No configuration found for timeframe {timeframe}")
             return timeframe
 
         fmt = _EXCHANGE_TF_FORMAT.get(exchange, "default")
@@ -123,7 +123,7 @@ class ExchangeFormatter:
             if "hours" in tf_config:
                 return str(tf_config["hours"])
             if "minutes" in tf_config:
-                return str(tf_config["minutes"] // 60)   # integer division — không qua float
+                return str(tf_config["minutes"] // 60)   # Integer division; no float conversion.
             return "24"
 
         return timeframe
@@ -131,11 +131,11 @@ class ExchangeFormatter:
     @staticmethod
     def parse_response(response_bytes: bytes, exchange: str) -> np.ndarray:
         """
-        Parse raw HTTP response bytes → np.ndarray (N, 6) float64.
+        Parse raw HTTP response bytes into an np.ndarray (N, 6) float64.
         [timestamp_ms, open, high, low, close, volume]
 
-        Dùng orjson (lõi C) thay json thuần.
-        Trả thẳng numpy array — không tạo list-of-dicts trung gian.
+        Use orjson (C core) instead of the standard json module.
+        Return a NumPy array directly; do not create an intermediate list of dicts.
         """
         try:
             data      = orjson.loads(response_bytes)
@@ -148,7 +148,7 @@ class ExchangeFormatter:
                 return ExchangeFormatter._parse_object_response(data, exchange, fmt)
 
         except Exception as e:
-            logger.error(f"Lỗi parse response từ {exchange}: {e} | raw[:200]={response_bytes[:200]!r}")
+            logger.error(f"Failed to parse response from {exchange}: {e} | raw[:200]={response_bytes[:200]!r}")
             return np.empty((0, 6), dtype=np.float64)
 
     @staticmethod
@@ -160,15 +160,15 @@ class ExchangeFormatter:
         """
         if not isinstance(data, list) or len(data) == 0:
             if isinstance(data, dict) and ('code' in data or 'msg' in data):
-                logger.error(f"{exchange} trả lỗi API: code={data.get('code')} msg={data.get('msg')}")
+                logger.error(f"{exchange} returned an API error: code={data.get('code')} msg={data.get('msg')}")
             else:
-                logger.error(f"Response từ {exchange} không phải list/rỗng: {repr(data)[:300]}")
+                logger.error(f"Response from {exchange} is not a list or is empty: {repr(data)[:300]}")
             return np.empty((0, 6), dtype=np.float64)
 
         mapping    = fmt.get('mapping', {})
         multiplier = _EXCHANGE_TS_MULTIPLIER.get(exchange, 1)
 
-        # Lấy index của từng field từ mapping — 1 lần duy nhất
+        # Get each field index from the mapping once.
         ts_idx = mapping.get('timestamp', {}).get('key', 0)
         o_idx  = mapping.get('open',      {}).get('key', 1)
         h_idx  = mapping.get('high',      {}).get('key', 2)
@@ -191,13 +191,13 @@ class ExchangeFormatter:
             result[:, 5] = full[:, v_idx]
 
         except (ValueError, TypeError, IndexError):
-            # Fallback: row-by-row cho malformed data
+            # Fallback: process malformed data row by row.
             result = np.empty((n, 6), dtype=np.float64)
             valid  = 0
             max_idx = max(ts_idx, o_idx, h_idx, l_idx, c_idx, v_idx)
             for item in data:
                 if not isinstance(item, list) or len(item) <= max_idx:
-                    logger.warning(f"Item không hợp lệ từ {exchange}: {item}")
+                    logger.warning(f"Invalid item from {exchange}: {item}")
                     continue
                 try:
                     result[valid, 0] = float(item[ts_idx])
@@ -208,9 +208,9 @@ class ExchangeFormatter:
                     result[valid, 5] = float(item[v_idx])
                     valid += 1
                 except (ValueError, TypeError, IndexError) as e:
-                    logger.warning(f"Lỗi parse candle từ {exchange}: {e}. Item: {item}")
+                    logger.warning(f"Failed to parse candle from {exchange}: {e}. Item: {item}")
             result = result[:valid]
-            logger.debug(f"Nhận được {valid} nến (fallback) từ {exchange}")
+            logger.debug(f"Received {valid} candles (fallback) from {exchange}")
             return result
 
         # Vectorized timestamp normalization
@@ -221,14 +221,14 @@ class ExchangeFormatter:
             if mask.any():
                 result[mask, 0] *= 1000
 
-        logger.debug(f"Nhận được {n} nến hợp lệ từ {exchange}")
+        logger.debug(f"Received {n} valid candles from {exchange}")
         return result
 
     @staticmethod
     def _parse_object_response(data: dict, exchange: str, fmt: dict) -> np.ndarray:
         """
         Parse object-type response (Bitstamp style).
-        Navigate data_path → build np.ndarray (N,6) float64 thẳng.
+        Navigate data_path and build an np.ndarray (N,6) float64 directly.
         operator.itemgetter (C-level) cho OHLC+ts; np.fromiter cho volume.
         """
         # Navigate data_path
@@ -238,9 +238,9 @@ class ExchangeFormatter:
                 items = items[path]
             else:
                 if isinstance(items, dict) and ('code' in items or 'msg' in items):
-                    logger.error(f"{exchange} trả lỗi API: code={items.get('code')} msg={items.get('msg')}")
+                    logger.error(f"{exchange} returned an API error: code={items.get('code')} msg={items.get('msg')}")
                 else:
-                    logger.warning(f"Không tìm thấy path '{path}' trong response của {exchange}: {repr(items)[:300]}")
+                    logger.warning(f"Path '{path}' not found in the response from {exchange}: {repr(items)[:300]}")
                 return np.empty((0, 6), dtype=np.float64)
 
         if not isinstance(items, list):
@@ -251,7 +251,7 @@ class ExchangeFormatter:
         mapping    = fmt.get('mapping', {})
         multiplier = _EXCHANGE_TS_MULTIPLIER.get(exchange, 1)
 
-        # Lấy key string của từng field từ mapping — 1 lần duy nhất
+        # Get each field's string key from the mapping once.
         ts_key = mapping.get('timestamp', {}).get('key', 'timestamp')
         o_key  = mapping.get('open',      {}).get('key', 'open')
         h_key  = mapping.get('high',      {}).get('key', 'high')
@@ -259,7 +259,7 @@ class ExchangeFormatter:
         c_key  = mapping.get('close',     {}).get('key', 'close')
         v_key  = mapping.get('volume',    {}).get('key', 'volume')
 
-        # Filter invalid items — list comp (không tránh khỏi do validation cần dict check)
+        # Filter invalid items with a list comprehension (required to validate each dict).
         required = (ts_key, o_key, h_key, l_key, c_key)
         valid_items = [
             item for item in items
@@ -272,14 +272,14 @@ class ExchangeFormatter:
         ohlcts_getter = operator.itemgetter(ts_key, o_key, h_key, l_key, c_key)
         ohlcts = np.array(list(map(ohlcts_getter, valid_items)), dtype=np.float64)  # (M, 5)
 
-        # Volume: np.fromiter — no temp list, C-level buffer; generator vì .get() default
+        # Volume: np.fromiter — no temporary list, C-level buffer; generator because of the .get() default.
         m    = len(valid_items)
         vols = np.fromiter(
             (item.get(v_key, 0.0) for item in valid_items),
             dtype=np.float64, count=m
         )
 
-        # Pre-allocate (M, 6) — assign thẳng, không copy
+        # Pre-allocate (M, 6) and assign directly without copying.
         result = np.empty((m, 6), dtype=np.float64)
         result[:, :5] = ohlcts
         result[:, 5]  = vols
@@ -292,7 +292,7 @@ class ExchangeFormatter:
             if mask.any():
                 result[mask, 0] *= 1000
 
-        logger.debug(f"Nhận được {m} nến hợp lệ từ {exchange}")
+        logger.debug(f"Received {m} valid candles from {exchange}")
         return result
 
 
@@ -301,7 +301,7 @@ class ExchangeFormatter:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class ExchangeURLBuilder:
-    # Cache symbol đã thành công — {f"{exchange}_{symbol}": variant}
+    # Cache successful symbols — {f"{exchange}_{symbol}": variant}.
     _successful_symbols: dict[str, str] = {}
 
     @staticmethod
@@ -314,28 +314,28 @@ class ExchangeURLBuilder:
         limit:    int = 1000,
     ) -> tuple[str, dict]:
         """
-        Build URL + params cho 1 request.
-        Tính interval_ms từ limit * timeframe_seconds để không vượt quá limit nến.
+        Build the URL and params for one request.
+        Calculate interval_ms from limit * timeframe_seconds so the request does not exceed the candle limit.
         """
         exchange_config = EXCHANGE_CONFIGS.get(exchange, {})
         if not exchange_config:
-            logger.error(f"Không tìm thấy cấu hình cho exchange {exchange}")
+            logger.error(f"No configuration found for exchange {exchange}")
             return "", {}
         if not exchange_config.get("active", False):
-            logger.error(f"Exchange {exchange} không active")
+            logger.error(f"Exchange {exchange} is inactive")
             return "", {}
 
         adjusted_start = start_ts if start_ts is not None else 1_293_840_000_000
 
-        # Tính interval_ms từ timeframe seconds + limit
+        # Calculate interval_ms from timeframe seconds and limit.
         tf_seconds_str = ExchangeFormatter.format_timeframe(timeframe, exchange)
         tf_seconds = int(tf_seconds_str) if tf_seconds_str.isdigit() else 3600
 
         interval_ms = limit * tf_seconds * 1000
         if end_ts is None:
-            adjusted_end = None                                    # no end → API trả từ start về sau
+            adjusted_end = None                                    # No end => the API returns data from start onward.
         elif end_ts == 0:
-            adjusted_end = adjusted_start + interval_ms            # 0 falsy → dùng interval window
+            adjusted_end = adjusted_start + interval_ms            # 0 is falsy; use the interval window.
         else:
             adjusted_end = min(adjusted_start + interval_ms, end_ts)
 
@@ -350,23 +350,23 @@ class ExchangeURLBuilder:
     @staticmethod
     def _find_exchange_symbol(exchange: str, symbol: str) -> str:
         """
-        Tìm variant đúng cho exchange — O(1) lookup từ _VARIANT_LOOKUP.
-        Cache kết quả đã dùng thành công vào _successful_symbols.
+        Find the correct variant for the exchange — O(1) lookup in _VARIANT_LOOKUP.
+        Cache the successfully used result in _successful_symbols.
         """
         cache_key = f"{exchange}_{symbol}"
         cached    = ExchangeURLBuilder._successful_symbols.get(cache_key)
         if cached:
-            logger.debug(f"Dùng symbol cached cho {exchange}: {cached}")
+            logger.debug(f"Using cached symbol for {exchange}: {cached}")
             return cached
 
-        # O(1) lookup thay vì 3 vòng lặp lồng
+        # O(1) lookup instead of three nested loops.
         variants = _VARIANT_LOOKUP.get(symbol.upper(), [])
         if not variants:
-            logger.warning(f"Không tìm thấy variants cho {symbol}, dùng symbol gốc")
+            logger.warning(f"No variants found for {symbol}; using the original symbol")
             return symbol
 
-        logger.debug(f"Tìm thấy {len(variants)} variants cho {symbol}: {variants}")
-        logger.debug(f"Dùng variant ưu tiên cho {exchange}: {variants[0]}")
+        logger.debug(f"Found {len(variants)} variants for {symbol}: {variants}")
+        logger.debug(f"Using preferred variant for {exchange}: {variants[0]}")
         return variants[0]
 
     @staticmethod
@@ -380,28 +380,28 @@ class ExchangeURLBuilder:
         limit:           int,
     ) -> tuple[str, dict]:
         """
-        Build URL + params từ exchange config.
-        exchange_name truyền thẳng vào — không tìm ngược từ config object.
+        Build the URL and params from exchange config.
+        Pass exchange_name directly; do not reverse-look it up from the config object.
         """
         try:
             api_url = exchange_config.get('api_url', '')
             if not api_url:
-                logger.error(f"Thiếu URL API cho exchange {exchange}")
+                logger.error(f"Missing API URL for exchange {exchange}")
                 return "", {}
 
-            # Replace {symbol} trong URL nếu có
+            # Replace {symbol} in the URL if present.
             if '{symbol}' in api_url:
                 api_url = api_url.replace('{symbol}', symbol.lower())
 
             formatted_tf = ExchangeFormatter.format_timeframe(timeframe, exchange)
             ts_format    = _EXCHANGE_TS_FORMAT.get(exchange, "milliseconds")
 
-            # Convert timestamps theo format exchange yêu cầu
-            # Dùng `is not None` — 0 (epoch) là giá trị hợp lệ, không được treat là falsy
+            # Convert timestamps to the format required by the exchange.
+            # Use `is not None`: 0 (epoch) is valid and must not be treated as falsy.
             adj_start = (start_ts // 1000 if ts_format == "seconds" else start_ts) if start_ts is not None else None
             adj_end   = (end_ts   // 1000 if ts_format == "seconds" else end_ts)   if end_ts   is not None else None
 
-            # Build params từ config — không loop thừa
+            # Build params from config without unnecessary loops.
             params_fmt = _EXCHANGE_FORMAT.get(exchange, {}).get('params', {})
             params: dict = {}
             for param_key, param_data in params_fmt.items():
@@ -416,26 +416,26 @@ class ExchangeURLBuilder:
                     elif value == '{limit}':     params[param_key] = str(limit)
                     else:                        params[param_key] = value
                 elif param_key == 'limit':
-                    params[param_key] = limit    # config integer → luôn dùng passed limit value
+                    params[param_key] = limit    # For an integer config value, always use the passed limit.
                 else:
                     params[param_key] = value
 
-            # Lọc params rỗng
+            # Filter empty params.
             params = {k: v for k, v in params.items() if v or v == 0}
 
-            logger.debug(f"Đã build URL cho {exchange}: {api_url}, params: {params}")
+            logger.debug(f"Built URL for {exchange}: {api_url}, params: {params}")
             return api_url, params
 
         except Exception as e:
-            logger.error(f"Lỗi build request cho {exchange}: {str(e)}")
+            logger.error(f"Failed to build request for {exchange}: {str(e)}")
             return "", {}
 
     @staticmethod
     def update_successful_symbol(exchange: str, symbol: str, successful_variant: str) -> None:
-        """Cache lại variant đã gọi API thành công."""
+        """Cache the variant that successfully called the API."""
         cache_key = f"{exchange}_{symbol}"
         ExchangeURLBuilder._successful_symbols[cache_key] = successful_variant
-        logger.info(f"Đã cache symbol thành công cho {exchange}: {successful_variant}")
+        logger.info(f"Cached successful symbol for {exchange}: {successful_variant}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -444,12 +444,12 @@ class ExchangeURLBuilder:
 
 class RateLimiter:
     """
-    Rate limiter per exchange — đọc rate_limit từ EXCHANGE_CONFIGS.
-    Dùng time.perf_counter() thay time.time() — độ chính xác cao hơn.
+    Per-exchange rate limiter — reads rate_limit from EXCHANGE_CONFIGS.
+    Uses time.perf_counter() instead of time.time() for better precision.
     """
 
     def __init__(self):
-        # Pre-build limits dict — không .get() chain mỗi lần apply
+        # Pre-build the limits dict; avoid a .get() chain on every apply.
         self._limits: dict[str, float] = {
             name: data.get('rate_limit', 1.0)
             for name, data in EXCHANGE_CONFIGS.items()
@@ -457,14 +457,14 @@ class RateLimiter:
         self._last_request: dict[str, float] = {}
 
     def apply_limit(self, exchange: str) -> None:
-        """Sleep nếu chưa đủ interval kể từ request cuối."""
+        """Sleep if the interval since the last request has not elapsed."""
         min_interval = self._limits.get(exchange, 0.5)
         last         = self._last_request.get(exchange, 0.0)
         elapsed      = time.perf_counter() - last
 
         if elapsed < min_interval:
             sleep_time = min_interval - elapsed
-            logger.debug(f"Rate limit: sleep {sleep_time:.3f}s cho {exchange}")
+            logger.debug(f"Rate limit: sleeping {sleep_time:.3f}s for {exchange}")
             time.sleep(sleep_time)
 
         self._last_request[exchange] = time.perf_counter()

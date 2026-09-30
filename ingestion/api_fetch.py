@@ -43,14 +43,14 @@ if not logger.handlers:
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
 
-# ── Multi-fetch config đọc 1 lần ở module level ──────────────────────────────
+# ── Read multi-fetch config once at module level ─────────────────────────────
 _MF             = HISTORICAL_DATA_CONFIG["multi_fetch"]
 _MF_ACTIVE      = _MF["active"]["value"]
 _MF_UNLIMITED   = _MF["unlimited"]["value"]
 _MF_MAX_WORKERS = _MF["max_workers"]["value"]
 
-# fetch_all=True → binary search tìm mốc sớm nhất từ API
-# fetch_all=False → start_date đã thiết lập → dùng _calculate_start_ts() trực tiếp
+# fetch_all=True => binary-search the API for the earliest available timestamp.
+# fetch_all=False => start_date is configured; use _calculate_start_ts() directly.
 _FETCH_ALL_ACTIVE: bool = (
     HISTORICAL_DATA_CONFIG
     .get("fetch_all", {})
@@ -58,7 +58,7 @@ _FETCH_ALL_ACTIVE: bool = (
     .get("value", False)
 )
 
-# Scan mode → Phase 1 lặp scan dimension + fetch tới khi không còn nến thiếu
+# Scan mode => Phase 1 repeatedly scans the dimension and fetches until no candles are missing.
 _SCAN_MODE_ACTIVE: bool = (
     HISTORICAL_DATA_CONFIG
     .get("scan_missing_timestamps", {})
@@ -68,11 +68,11 @@ _SCAN_MODE_ACTIVE: bool = (
 
 _EMPTY_CANDLES: np.ndarray = np.empty((0, 6), dtype=np.float64)
 
-# ── Concurrency "làn" + rate + backoff per exchange — đọc 1 lần ──────────────
-# Mỗi "làn" = 1 slot semaphore chạy đồng thời, tự tuân thủ rate_limit độc lập.
-# Tốc độ tổng ≈ số_làn / rate_limit (req/s), tự ghìm về ngưỡng an toàn nhờ 429 backoff.
+# ── Per-exchange concurrency "lanes", rate, and backoff — read once ──────────
+# Each "lane" is one concurrent semaphore slot with its own rate_limit.
+# Total throughput ≈ lanes / rate_limit (req/s), automatically kept within safe limits by 429 backoff.
 def _pick_rate(cfg: dict) -> float:
-    """rate_limit per-lane (giây). fetch_all dùng rate_limit_fetch_all nếu có."""
+    """Per-lane rate_limit (seconds). fetch_all uses rate_limit_fetch_all when available."""
     if _FETCH_ALL_ACTIVE:
         return cfg.get("rate_limit_fetch_all", cfg.get("rate_limit", 0.2))
     return cfg.get("rate_limit", 0.2)
@@ -89,12 +89,12 @@ _EXCHANGE_BACKOFF_BASE: Dict[str, float] = {
 _EXCHANGE_MAX_BACKOFF: Dict[str, float] = {
     name: float(cfg.get("max_backoff", 30.0)) for name, cfg in EXCHANGE_CONFIGS.items()
 }
-# Trần cứng số socket đồng thời khi multi_fetch.unlimited — tránh mở 7400 socket cùng lúc
+# Hard cap on concurrent sockets when multi_fetch.unlimited; prevents opening 7400 sockets at once.
 _HARD_CONCURRENCY_CAP: int = 80
 
-# P3.14 — RAM guard CANH ĐỘNG (theo % RAM máy thật, không hard-code số cứng)
-_RAM_MIN_FREE_RATIO: float = 0.15   # giữ trống ≥ 15% RAM máy
-_RAM_WAIT_MAX:       int   = 10     # chờ tối đa 10 × 0.5s = 5s rồi tiếp tục (không block vô hạn)
+# P3.14 — DYNAMIC RAM guard (based on the machine's actual RAM percentage; no hard-coded capacity).
+_RAM_MIN_FREE_RATIO: float = 0.15   # Keep at least 15% of machine RAM free.
+_RAM_WAIT_MAX:       int   = 10     # Wait at most 10 × 0.5s = 5s, then continue (never block indefinitely).
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -105,7 +105,7 @@ class TensorBuffer:
     """
     Buffer ndarray(N,6) per queue_key.
     queue_key = (market_category, symbol_category, symbol, timeframe)
-    Thread-safe — dùng threading.Lock cho read-modify-write.
+    Thread-safe — uses threading.Lock for read-modify-write.
     """
 
     def __init__(self):
@@ -113,7 +113,7 @@ class TensorBuffer:
         self._lock = threading.Lock()
 
     def add_candles(self, queue_key: tuple, candles: np.ndarray) -> None:
-        """np.concatenate — C-level, không Python loop."""
+        """np.concatenate — C-level, no Python loop."""
         if candles is None or len(candles) == 0:
             return
         with self._lock:
@@ -137,30 +137,30 @@ class TensorBuffer:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# SlidingWindowRateLimiter — leaky-bucket pacer: RẢI ĐỀU theo thời gian + self-governing 429
+# SlidingWindowRateLimiter — leaky-bucket pacer: evenly spaced requests over time + self-governing 429 response.
 # ══════════════════════════════════════════════════════════════════════════════
 
 class SlidingWindowRateLimiter:
     """
-    Pacer kiểu leaky-bucket — KHÔNG cho bùng nổ đồng thời tuyệt đối: mỗi request
-    được cấp 1 "slot" cách đều nhau (1/rate giây) thay vì 80 cái đập cùng 1 thời điểm.
-    Giống "điều phối giao thông" trên 80 làn: vẫn 80 làn, nhưng xe vào rải đều.
+    Leaky-bucket pacer — NEVER allows an instantaneous request burst: each request
+    gets a slot spaced 1/rate seconds apart instead of 80 requests arriving at once.
+    Like traffic control across 80 lanes: all 80 lanes remain available, but arrivals are evenly spaced.
 
-    rate_per_second = trần request/giây = số_làn / rate_limit_per_lane.
-    429 → throttle() giãn slot (giảm nửa rate); thành công → recover() hồi dần về base.
+    rate_per_second = request/second ceiling = lane count / rate_limit_per_lane.
+    429 => throttle() widens slot spacing (halves the rate); success => recover() gradually restores the base rate.
 
-    DÙNG CHUNG (global per-exchange) cho cả run — reserve slot rồi sleep NGOÀI lock
-    để các coroutine đặt chỗ song song, mỗi cái nhận 1 mốc thời gian riêng cách đều.
+    SHARED globally per exchange for the entire run — reserve a slot, then sleep OUTSIDE the lock
+    so coroutines can reserve concurrently and each receives its own evenly spaced timestamp.
     """
 
     def __init__(self, rate_per_second: float):
         self._base_rate: float = max(1.0, rate_per_second)
         self._rate: float = self._base_rate
-        self._next: float = 0.0          # mốc monotonic sớm nhất được phép phát kế tiếp
+        self._next: float = 0.0          # Earliest monotonic time when the next request may be sent.
         self._lock = asyncio.Lock()
 
     async def wait(self) -> None:
-        # Reserve 1 slot cách đều trong lock (rẻ, không sleep trong lock), rồi sleep ngoài
+        # Reserve one evenly spaced slot under the lock (cheap; no sleeping under lock), then sleep outside.
         async with self._lock:
             now      = time.monotonic()
             interval = 1.0 / self._rate
@@ -171,31 +171,31 @@ class SlidingWindowRateLimiter:
             await asyncio.sleep(delay)
 
     def throttle(self) -> None:
-        """Giãn slot khi gặp 429 — giảm nửa rate, sàn 1 req/s."""
+        """Widen slot spacing on 429 — halve the rate, with a floor of 1 req/s."""
         self._rate = max(1.0, self._rate / 2.0)
 
     def recover(self) -> None:
-        """Hồi phục dần về base rate sau mỗi request thành công."""
+        """Gradually recover toward the base rate after each successful request."""
         if self._rate < self._base_rate:
             self._rate = min(self._base_rate, self._rate + 1.0)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AsyncRequestBatcher — semaphore "làn" + sliding-window + 429/Retry-After backoff
+# AsyncRequestBatcher — "lane" semaphore + sliding-window + 429/Retry-After backoff.
 # ══════════════════════════════════════════════════════════════════════════════
 
 class AsyncRequestBatcher:
     """
-    Batch fetch async với aiohttp.
-    Mô hình "nhiều làn": Semaphore giới hạn số request đồng thời (số làn),
-    SlidingWindowRateLimiter cho bùng nổ song song trong trần rate.
-    parse_response(bytes, exchange) → ndarray(N,6) trực tiếp — zero-copy, zero dict.
+    Async batch fetch with aiohttp.
+    "Multiple lanes" model: Semaphore limits concurrent requests (lane count),
+    while SlidingWindowRateLimiter paces parallel requests within the rate ceiling.
+    parse_response(bytes, exchange) returns ndarray(N,6) directly — zero-copy, no dicts.
     """
     MAX_RETRIES = 3
 
     @staticmethod
     def _parse_retry_after(resp: aiohttp.ClientResponse) -> Optional[float]:
-        """Đọc header Retry-After (giây) nếu có."""
+        """Read the Retry-After header (seconds), if present."""
         val = resp.headers.get("Retry-After")
         if not val:
             return None
@@ -213,7 +213,7 @@ class AsyncRequestBatcher:
         params: dict,
         exchange: str,
     ) -> np.ndarray:
-        """1 request với retry + 429/Retry-After backoff. Trả ndarray(N,6) float64."""
+        """Make one request with retry and 429/Retry-After backoff. Return ndarray(N,6) float64."""
         backoff_base = _EXCHANGE_BACKOFF_BASE.get(exchange, 2.0)
         max_backoff = _EXCHANGE_MAX_BACKOFF.get(exchange, 30.0)
         async with semaphore:
@@ -222,21 +222,21 @@ class AsyncRequestBatcher:
                 try:
                     async with session.get(url, params=params) as resp:
                         if resp.status in (429, 418):
-                            # Sàn đẩy lùi → siết rate + chờ Retry-After/exponential backoff
+                            # The exchange pushed back => tighten the rate and wait for Retry-After/exponential backoff.
                             rate_limiter.throttle()
                             retry_after = self._parse_retry_after(resp)
                             delay = retry_after if retry_after is not None else min(
                                 backoff_base * (2 ** attempt), max_backoff
                             )
                             logger.warning(
-                                f"HTTP {resp.status} từ {exchange} → throttle, "
-                                f"chờ {delay:.1f}s (retry {attempt+1}/{self.MAX_RETRIES})"
+                                f"HTTP {resp.status} from {exchange} => throttling, "
+                                f"waiting {delay:.1f}s (retry {attempt+1}/{self.MAX_RETRIES})"
                             )
                             await asyncio.sleep(delay)
                             continue
                         if resp.status != 200:
                             logger.warning(
-                                f"HTTP {resp.status} từ {exchange}, retry {attempt+1}/{self.MAX_RETRIES}"
+                                f"HTTP {resp.status} from {exchange}, retry {attempt+1}/{self.MAX_RETRIES}"
                             )
                             await asyncio.sleep(min(backoff_base * (2 ** attempt), max_backoff))
                             continue
@@ -244,7 +244,7 @@ class AsyncRequestBatcher:
                         rate_limiter.recover()
                         return ExchangeFormatter.parse_response(raw, exchange)
                 except Exception as e:
-                    logger.warning(f"Lỗi fetch {exchange} attempt {attempt+1}: {e}")
+                    logger.warning(f"Fetch failed for {exchange}, attempt {attempt+1}: {e}")
                     await asyncio.sleep(min(backoff_base * (2 ** attempt), max_backoff))
             return _EMPTY_CANDLES
 
@@ -256,12 +256,12 @@ class AsyncRequestBatcher:
         rate_limiter: "SlidingWindowRateLimiter",
     ) -> np.ndarray:
         """
-        Fetch song song qua semaphore + pacer GLOBAL per-exchange (truyền vào, dùng chung).
-        request_batch: [(url, params, request_info), ...], info phải có 'exchange'.
-        Trả ndarray(N_total, 6) float64 — np.concatenate kết quả.
+        Fetch concurrently through a GLOBAL per-exchange semaphore and pacer (passed in and shared).
+        request_batch: [(url, params, request_info), ...]; info must include 'exchange'.
+        Return ndarray(N_total, 6) float64 by concatenating the results.
 
-        session/semaphore/rate_limiter dùng CHUNG cho cả run (1 event loop):
-        diệt DNS storm + reuse connection; trần 80 là GLOBAL, pacer rải đều nhịp phát.
+        session/semaphore/rate_limiter are SHARED for the entire run (one event loop):
+        prevents DNS storms and reuses connections; the cap of 80 is GLOBAL and the pacer spaces requests evenly.
         """
         if not request_batch:
             return _EMPTY_CANDLES
@@ -279,14 +279,14 @@ class AsyncRequestBatcher:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# DataFetcher — orchestrator chính
+# DataFetcher — main orchestrator.
 # ══════════════════════════════════════════════════════════════════════════════
 
 class DataFetcher:
-    """Fetch dữ liệu từ exchange + aggregate custom TF + ghi TileDB."""
+    """Fetch data from exchanges, aggregate custom timeframes, and write to TileDB."""
 
     def __init__(self):
-        # Share calc_tf instance từ TimestampScanner — single source of truth
+        # Share the calc_tf instance from TimestampScanner — single source of truth.
         self.timestamp_scanner = TimestampScanner()
         calc_tf = self.timestamp_scanner.calc_tf
 
@@ -298,7 +298,7 @@ class DataFetcher:
         )
         self.exchange_url_builder = ExchangeURLBuilder()
         self.exchange_formatter = ExchangeFormatter()
-        self.rate_limiter = RateLimiter()              # sync — dùng binary search
+        self.rate_limiter = RateLimiter()              # Synchronous — used by binary search.
         self.async_batcher = AsyncRequestBatcher()
 
         # State
@@ -306,24 +306,24 @@ class DataFetcher:
         self.symbol_data_start_cache: Dict[str, int] = {}
         self.tensor_buffer = TensorBuffer()
 
-        # HTTP resources DÙNG CHUNG (global per-exchange), tạo trong event loop của run_phase1.
+        # HTTP resources are SHARED globally per exchange, created in the run_phase1 event loop.
         # {exchange: (ClientSession, asyncio.Semaphore(80), SlidingWindowRateLimiter)}
         self._http: Dict[str, tuple] = {}
 
-        # Executor RIÊNG cho TileDB blocking (scan/flush) — TÁCH khỏi default executor
-        # mà aiohttp dùng cho DNS getaddrinfo, để cold-start không bị bỏ đói DNS.
+        # Dedicated executor for blocking TileDB operations (scan/flush), SEPARATE from the default executor
+        # aiohttp uses for DNS getaddrinfo, so cold-start does not starve DNS.
         self._io_executor: Optional[ThreadPoolExecutor] = None
-        # Executor RIÊNG cho aiohttp DNS getaddrinfo (set làm default executor của loop).
+        # Dedicated executor for aiohttp DNS getaddrinfo (set as the loop's default executor).
         self._dns_executor: Optional[ThreadPoolExecutor] = None
-        # Executor TÁI DÙNG cho Phase 2 aggregate — continuous gọi aggregate mỗi chu kỳ,
-        # tạo pool mới mỗi layer/chu kỳ = thread churn → mỗi thread mới có thể chiếm 1
-        # arena glibc mới (RSS ratchet). Giữ 1 pool, chỉ dựng lại khi cần NHIỀU worker hơn.
+        # REUSED executor for Phase 2 aggregation — continuous mode aggregates every cycle.
+        # Creating a pool per layer/cycle causes thread churn; each new thread may occupy another
+        # glibc arena (RSS ratcheting). Keep one pool and rebuild only when MORE workers are needed.
         self._agg_executor: Optional[ThreadPoolExecutor] = None
         self._agg_workers: int = 0
 
-        # TF active tính 1 lần ở _setup_phase1, tái dùng mỗi _fetch_pass (continuous).
+        # Active TFs are computed once in _setup_phase1 and reused for every _fetch_pass (continuous mode).
         self._active_tfs: List[str] = []
-        # Cờ "có ghi nến mới" — chỉ consolidate khi True (cả continuous lẫn one-shot).
+        # "New candles written" flag — consolidate only when True (continuous and one-shot modes).
         self._consolidate_dirty: bool = False
 
 
@@ -331,9 +331,9 @@ class DataFetcher:
 
     async def _get_http(self, exchange: str) -> tuple:
         """
-        Lấy (session, semaphore, pacer) dùng chung cho exchange — tạo 1 lần/run.
-        1 ClientSession → 1 connector → DNS resolve 1 lần (diệt DNS storm).
-        Semaphore = trần concurrency GLOBAL (80 khi unlimited); pacer rải đều nhịp phát.
+        Get the shared (session, semaphore, pacer) for an exchange — create once per run.
+        One ClientSession => one connector => one DNS resolution (prevents DNS storms).
+        Semaphore = GLOBAL concurrency ceiling (80 when unlimited); pacer spaces requests evenly.
         """
         res = self._http.get(exchange)
         if res is None:
@@ -352,24 +352,24 @@ class DataFetcher:
             semaphore = asyncio.Semaphore(lanes)
             pacer     = SlidingWindowRateLimiter(rate_per_second)
             logger.info(
-                f"{exchange}: trần GLOBAL {lanes} làn + pacing rải đều "
-                f"~{rate_per_second:.0f} req/s (rate/làn={rate_per_lane}s)"
+                f"{exchange}: GLOBAL ceiling of {lanes} lanes with evenly spaced pacing "
+                f"~{rate_per_second:.0f} req/s (rate/lane={rate_per_lane}s)"
             )
             res = (session, semaphore, pacer)
             self._http[exchange] = res
         return res
 
     async def _close_http(self) -> None:
-        """Đóng tất cả session dùng chung cuối run_phase1."""
+        """Close all shared sessions at the end of run_phase1."""
         for session, _, _ in self._http.values():
             await session.close()
         self._http.clear()
 
     async def _to_io(self, fn, *args):
         """
-        Chạy hàm blocking TileDB (scan/flush) trên executor RIÊNG (_io_executor),
-        TÁCH khỏi default executor mà aiohttp dùng cho DNS getaddrinfo → cold-start
-        không bị bỏ đói DNS. _io_executor được set ở đầu run_phase1.
+        Run blocking TileDB functions (scan/flush) on the dedicated _io_executor,
+        SEPARATE from the default executor aiohttp uses for DNS getaddrinfo, so cold-start
+        does not starve DNS. _io_executor is set at the start of run_phase1.
         """
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._io_executor, fn, *args)
@@ -377,20 +377,20 @@ class DataFetcher:
     @staticmethod
     def _prime_executor(ex: ThreadPoolExecutor, n: int) -> None:
         """
-        Warm-up: ép start ĐỦ n worker NGAY (lúc chưa có log contention), rồi để idle sẵn.
-        Sau prime, mọi submit chỉ tái dùng worker → KHÔNG bao giờ phải thread.start()
-        giữa event loop (nguyên nhân treo: thread.start() chờ bootstrap khi worker khác
-        đang giữ GIL trong picologging emit). Dùng Barrier để buộc đúng n thread start.
+        Warm-up: force all n workers to start IMMEDIATELY (before log contention), then leave them idle.
+        After priming, every submit reuses an existing worker; thread.start() is NEVER needed inside
+        the event loop (hang cause: thread.start() waits for bootstrap while another worker holds the
+        GIL during picologging emit). Use a Barrier to ensure exactly n threads start.
         """
         barrier = threading.Barrier(n + 1)
         for _ in range(n):
             ex.submit(barrier.wait)
-        barrier.wait()   # đợi đủ n worker đã start + chạm barrier → tất cả đã sống
+        barrier.wait()   # Wait until all n workers have started and reached the barrier.
 
     @staticmethod
     def _ram_available_ratio() -> float:
-        """P3.14: tỉ lệ RAM trống = MemAvailable/MemTotal đọc từ /proc/meminfo (lõi OS,
-        chỉ đọc file + parse 2 dòng, không loop trên data). Lỗi → 1.0 (bỏ qua guard)."""
+        """P3.14: free RAM ratio = MemAvailable/MemTotal from /proc/meminfo (OS-level;
+        read the file and parse two lines, no data loop). On error return 1.0 (skip the guard)."""
         try:
             with open('/proc/meminfo', 'rb') as f:
                 data = f.read()
@@ -409,28 +409,29 @@ class DataFetcher:
 
     async def _ram_guard(self, stage: str = "") -> None:
         """
-        P3.14: canh RAM ĐỘNG trước tác vụ nặng. Nếu trống < ngưỡng %RAM máy → gc.collect()
-        + chờ ngắn (có timeout, KHÔNG block vô hạn) cho RAM hồi. Thích nghi mọi cỡ máy.
+        P3.14: dynamically monitor RAM before heavy tasks. If free RAM < the machine's percentage threshold,
+        call gc.collect() and wait briefly (with a timeout; NEVER block indefinitely) for RAM to recover.
+        Adapts to machines of any size.
         """
         ratio = self._ram_available_ratio()
         if ratio >= _RAM_MIN_FREE_RATIO:
             return
         logger.warning(
-            f"RAM trống {ratio*100:.0f}% < {_RAM_MIN_FREE_RATIO*100:.0f}% ({stage}) "
-            f"→ gc.collect() + chờ hồi RAM"
+            f"Free RAM {ratio*100:.0f}% < {_RAM_MIN_FREE_RATIO*100:.0f}% ({stage}); "
+            f"running gc.collect() and waiting for recovery"
         )
         gc.collect()
         for _ in range(_RAM_WAIT_MAX):
             await asyncio.sleep(0.5)
             if self._ram_available_ratio() >= _RAM_MIN_FREE_RATIO:
-                logger.info(f"RAM đã hồi ({stage})")
+                logger.info(f"RAM recovered ({stage})")
                 return
-        logger.warning(f"RAM vẫn thấp sau chờ ({stage}) → tiếp tục thận trọng")
+        logger.warning(f"RAM remains low after waiting ({stage}); continuing cautiously")
 
     def _prewarm_dns(self) -> None:
         """
-        Pre-resolve DNS host của mọi exchange active 1 lần (sync) → OS DNS cache ấm,
-        aiohttp resolve lần đầu hit cache tức thì, không vướng executor lúc cold-start.
+        Synchronously pre-resolve every active exchange host once to warm the OS DNS cache;
+        aiohttp's first resolution then hits the cache immediately without contending for the executor at cold-start.
         """
         from urllib.parse import urlparse
         seen: set = set()
@@ -445,15 +446,15 @@ class DataFetcher:
                 socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
                 logger.info(f"Pre-resolved DNS {host}")
             except Exception as e:
-                logger.warning(f"Pre-resolve DNS {host} lỗi: {e}")
+                logger.warning(f"DNS pre-resolution failed for {host}: {e}")
 
     # ── Flush buffer → TileDB ──────────────────────────────────────────────────
 
     def _flush_keys(self, keys: List[tuple]) -> None:
         """
-        Ghi các queue_key chỉ định xuống TileDB qua batch_insert_multi (multi_write).
-        Mỗi TF flush key của mình → không đua giữa các coroutine cùng symbol.
-        Gọi qua _to_io (executor RIÊNG) để không chặn event loop / không đói DNS.
+        Write the specified queue_keys to TileDB through batch_insert_multi (multi_write).
+        Each TF flushes its own key, avoiding races between coroutines for the same symbol.
+        Run through _to_io (dedicated executor) so the event loop is not blocked and DNS is not starved.
         """
         tasks: List[tuple] = []
         for queue_key in keys:
@@ -468,18 +469,18 @@ class DataFetcher:
 
         results = self.db_manager.batch_insert_multi(tasks)
 
-        # Update cache sau khi ghi xong (giữ nguyên logic update_cache_after_write)
+        # Update the cache after writing (preserve update_cache_after_write behavior).
         for market_category, symbol_category, symbol, timeframe, _ in tasks:
             array_path = build_array_path(market_category, symbol_category, symbol)
             self.cache_manager.update_cache_after_write(array_path, timeframe)
 
         total = sum(results.values())
         if total > 0:
-            self._consolidate_dirty = True   # có ghi nến mới → cần consolidate gộp fragment
-        logger.info(f"Flush {len(tasks)} arrays, tổng {total} candles vào TileDB")
+            self._consolidate_dirty = True   # New candles were written; consolidate fragments.
+        logger.info(f"Flushed {len(tasks)} arrays, {total} candles total to TileDB")
 
     def _flush_to_db(self) -> None:
-        """Flush toàn bộ buffer — wrapper quanh _flush_keys (giữ tương thích Phase 2)."""
+        """Flush the entire buffer — wrapper around _flush_keys (preserves Phase 2 compatibility)."""
         self._flush_keys(self.tensor_buffer.get_all_keys())
 
     # ── Conflict resolution helpers ────────────────────────────────────────────
@@ -487,27 +488,27 @@ class DataFetcher:
     def _record_fetch_result(self, symbol: str, timeframe: str, has_data: bool) -> None:
         key = (symbol, timeframe)
         self.fetch_results[key] = has_data
-        status = "CÓ DATA" if has_data else "KHÔNG CÓ DATA"
-        logger.debug(f"Ghi nhận fetch: {symbol} ({timeframe}) → {status}")
+        status = "HAS DATA" if has_data else "NO DATA"
+        logger.debug(f"Recorded fetch: {symbol} ({timeframe}) → {status}")
 
     def _check_regular_timeframe_has_data(self, symbol: str, timeframe: str) -> bool:
         return self.fetch_results.get((symbol, timeframe), False)
 
     def _should_skip_custom_timeframe(self, symbol: str, timeframe_name: str) -> bool:
-        """Skip aggregate nếu timeframe đã được fetch như regular và có data."""
+        """Skip aggregation if this timeframe was fetched as a regular timeframe and has data."""
         if timeframe_name not in TIMEFRAMES:
             return False
         if not TIMEFRAMES[timeframe_name].get("active", False):
             return False
         has_data = self._check_regular_timeframe_has_data(symbol, timeframe_name)
         if has_data:
-            logger.info(f"{symbol} ({timeframe_name}): TIMEFRAMES đã có data → Bỏ qua aggregate")
+            logger.info(f"{symbol} ({timeframe_name}): TIMEFRAMES already has data; skipping aggregation")
             return True
-        logger.info(f"{symbol} ({timeframe_name}): TIMEFRAMES không data → Vẫn aggregate")
+        logger.info(f"{symbol} ({timeframe_name}): TIMEFRAMES has no data; aggregating anyway")
         return False
 
     def _get_active_custom_timeframes(self, symbol: str) -> Dict[str, dict]:
-        """Trả {tf_name: tf_data} cho custom TF active + không bị skip do conflict."""
+        """Return {tf_name: tf_data} for active custom TFs that are not skipped due to conflicts."""
         if not CUSTOM_TIMEFRAMES.get("enable", False):
             return {}
         custom_intervals = CUSTOM_TIMEFRAMES.get("custom_intervals", {})
@@ -521,10 +522,10 @@ class DataFetcher:
     # ── Exchange selection ─────────────────────────────────────────────────────
 
     def _find_suitable_exchange(self, symbol_pair: str) -> Optional[str]:
-        """Tìm exchange active đầu tiên. _VARIANT_LOOKUP đã xác nhận symbol có variants."""
+        """Find the first active exchange. _VARIANT_LOOKUP has already confirmed that the symbol has variants."""
         variants = _VARIANT_LOOKUP.get(symbol_pair.upper(), [])
         if not variants:
-            logger.warning(f"Không có variants cho {symbol_pair}")
+            logger.warning(f"No variants found for {symbol_pair}")
             return None
         for exchange_name, exchange_data in EXCHANGE_CONFIGS.items():
             if exchange_data.get('active', False):
@@ -534,35 +535,35 @@ class DataFetcher:
     # ── Time range ─────────────────────────────────────────────────────────────
 
     def _calculate_time_range(self, timeframe: str) -> int:
-        """Trả end_ts = mốc candle đóng cửa gần nhất cho timeframe."""
+        """Return end_ts, the most recent closed-candle boundary for the timeframe."""
         return self.timestamp_scanner.calc_tf._get_current_closed_candle_time(timeframe)
 
-    # ── Binary search tìm earliest data start ─────────────────────────────────
+    # ── Binary search for the earliest data start ─────────────────────────────
 
     def _find_earliest_data_start_for_symbol(
         self, market_category: str, symbol_category: str,
         symbol: str, exchange: str,
     ) -> Optional[int]:
-        """Tìm mốc data start sớm nhất API có cho symbol — in-memory cache per run."""
+        """Find the earliest data start available from the API for a symbol; cache in memory per run."""
         cache_key = f"{exchange}_{symbol}"
 
-        # In-memory cache — tránh binary search lặp cho cùng symbol trong 1 run
+        # In-memory cache — avoid repeating binary search for the same symbol in one run.
         if cache_key in self.symbol_data_start_cache:
             cached_ts = self.symbol_data_start_cache[cache_key]
             logger.info(f"Cached start {cache_key}: {cached_ts}")
             return cached_ts
 
-        logger.info(f"Tìm mốc data start cho {symbol} (exchange={exchange})...")
+        logger.info(f"Finding earliest data start for {symbol} (exchange={exchange})...")
 
         active_timeframes = {
             tf_name: tf_data for tf_name, tf_data in TIMEFRAMES.items()
             if tf_data.get("active", False)
         }
         if not active_timeframes:
-            logger.error("Không có timeframe nào active")
+            logger.error("No active timeframes")
             return None
 
-        # Sort theo minutes giảm dần — TF lớn tìm trước (ít nến → nhanh hơn)
+        # Sort by descending minutes — search larger TFs first (fewer candles, therefore faster).
         sorted_tfs = sorted(
             active_timeframes.items(),
             key=lambda x: x[1].get("minutes", x[1].get("hours", 0) * 60),
@@ -573,11 +574,11 @@ class DataFetcher:
 
         for tf_name, tf_data in sorted_tfs:
             tf_minutes = tf_data.get("minutes", tf_data.get("hours", 0) * 60)
-            interval_ms = tf_minutes * 60_000   # step size = 1 nến
-            logger.info(f"Thử timeframe {tf_name} ({tf_minutes} phút)")
+            interval_ms = tf_minutes * 60_000   # Step size = one candle.
+            logger.info(f"Trying timeframe {tf_name} ({tf_minutes} minutes)")
             end_ts = self._calculate_time_range(tf_name)
 
-            # Variants — _VARIANT_LOOKUP O(1), bao gồm uppercase/lowercase + cached priority
+            # Variants — _VARIANT_LOOKUP is O(1), includes upper/lowercase forms and cached priority.
             all_variants = list(_VARIANT_LOOKUP.get(symbol.upper(), []))
             sym_cache_key = f"{exchange}_{symbol}"
             cached_sym = ExchangeURLBuilder._successful_symbols.get(sym_cache_key)
@@ -587,21 +588,21 @@ class DataFetcher:
                 all_variants.insert(0, cached_sym)
 
             for variant in all_variants:
-                logger.info(f"  Thử variant {variant}...")
+                logger.info(f"  Trying variant {variant}...")
                 earliest_ts = self._find_data_start_with_binary_search(
                     exchange=exchange, variant=variant, timeframe=tf_name,
                     config_start_ts=config_start_ts, end_ts=end_ts,
                     interval_ms=interval_ms,
                 )
                 if earliest_ts is not None:
-                    logger.info(f"Mốc {symbol} ({tf_name}, {variant}): {earliest_ts}")
+                    logger.info(f"Earliest timestamp for {symbol} ({tf_name}, {variant}): {earliest_ts}")
                     ExchangeURLBuilder.update_successful_symbol(exchange, symbol, variant)
                     self.symbol_data_start_cache[cache_key] = earliest_ts
                     return earliest_ts
 
-            logger.warning(f"Không tìm thấy data cho {tf_name}, thử TF nhỏ hơn")
+            logger.warning(f"No data found for {tf_name}; trying a smaller TF")
 
-        logger.error(f"Không tìm thấy mốc data start cho {symbol}")
+        logger.error(f"Could not find an earliest data start for {symbol}")
         return None
 
     def _find_data_start_with_binary_search(
@@ -645,15 +646,15 @@ class DataFetcher:
     ) -> Optional[int]:
         timeout = aiohttp.ClientTimeout(total=30)
         connector = aiohttp.TCPConnector(family=socket.AF_INET)
-        # Binary search tuần tự (1 làn) — sliding-window 1/rate_limit req/s + 429 backoff
+        # Sequential binary search (one lane) — sliding-window 1/rate_limit req/s + 429 backoff.
         rate_per_lane = _EXCHANGE_RATE.get(exchange, 0.2)
         rate_limiter = SlidingWindowRateLimiter(1.0 / rate_per_lane if rate_per_lane > 0 else 5.0)
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             if await self._check_api_async(session, rate_limiter, url, base_params, exchange):
-                logger.info(f"Có data tại left bound {left}")
+                logger.info(f"Data exists at the left bound {left}")
                 return left
 
-            logger.info(f"Không có data tại left bound, binary search...")
+            logger.info("No data at the left bound; starting binary search...")
             earliest_ts: Optional[int] = None
             iteration = 0
 
@@ -670,16 +671,16 @@ class DataFetcher:
                 if await self._check_api_async(session, rate_limiter, url, params, exchange):
                     earliest_ts = mid
                     right = mid - interval_ms
-                    logger.info(f"  Tìm thấy data tại {mid}, lùi trái tìm sớm hơn (right={right})")
+                    logger.info(f"  Data found at {mid}; searching earlier (right={right})")
                 else:
                     left = mid + interval_ms
-                    logger.info(f"  Không có data tại {mid}, tiến phải (left={left})")
+                    logger.info(f"  No data at {mid}; moving right (left={left})")
 
             if earliest_ts is not None:
                 _dt = datetime.fromtimestamp(earliest_ts / 1000, tz=timezone(timedelta(hours=7))).strftime('%H:%M:%S %A/%d/%m/%Y')
-                logger.info(f"BS hoàn thành {iteration} iter cho {timeframe}: earliest={earliest_ts} ({_dt})")
+                logger.info(f"Binary search completed in {iteration} iterations for {timeframe}: earliest={earliest_ts} ({_dt})")
             else:
-                logger.warning(f"BS không tìm thấy data sau {iteration} iter cho {timeframe}")
+                logger.warning(f"Binary search found no data after {iteration} iterations for {timeframe}")
             return earliest_ts
 
     async def _check_api_async(
@@ -698,7 +699,7 @@ class DataFetcher:
                         delay = retry_after if retry_after is not None else min(
                             backoff_base * (2 ** attempt), max_backoff
                         )
-                        logger.warning(f"HTTP {resp.status} (check) {exchange} → chờ {delay:.1f}s")
+                        logger.warning(f"HTTP {resp.status} (check) {exchange}; waiting {delay:.1f}s")
                         await asyncio.sleep(delay)
                         continue
                     if resp.status != 200:
@@ -709,7 +710,7 @@ class DataFetcher:
                     rate_limiter.recover()
                     return len(ExchangeFormatter.parse_response(raw, exchange)) > 0
             except Exception as e:
-                logger.warning(f"Lỗi check data attempt {attempt+1}/3: {e}")
+                logger.warning(f"Data check failed, attempt {attempt+1}/3: {e}")
                 await asyncio.sleep(min(backoff_base * (2 ** attempt), max_backoff))
         return False
 
@@ -725,13 +726,13 @@ class DataFetcher:
         queue_key = (market_category, symbol_category, symbol, timeframe)
 
         if _SCAN_MODE_ACTIVE:
-            # Phase 1 lặp: scan dimension → fetch nến thiếu → flush, tới khi hết
+            # Phase 1 loop: scan the dimension -> fetch missing candles -> flush until complete.
             success = await self._fetch_until_complete(
                 market_category, symbol_category, symbol,
                 timeframe, exchange, start_ts, end_ts,
             )
         else:
-            # Cache mode: fetch 1 lượt → flush nguyên khối key này (TileDB blocking qua to_thread)
+            # Cache mode: fetch once -> flush this entire key (blocking TileDB call through to_thread).
             success = await self._fetch_and_queue_data(
                 market_category, symbol_category, symbol,
                 timeframe, exchange, start_ts, end_ts,
@@ -742,7 +743,7 @@ class DataFetcher:
         return success
 
     def _count_missing_candles(self, intervals: np.ndarray, timeframe: str) -> int:
-        """Tổng số nến thiếu trong các intervals (N,2) — đo độ hội tụ của vòng lặp."""
+        """Count missing candles across (N,2) intervals — measure loop convergence."""
         iv = self.timestamp_scanner.calc_tf._get_timeframe_minutes(timeframe) * 60_000
         if iv <= 0 or intervals is None or len(intervals) == 0:
             return 0
@@ -755,10 +756,10 @@ class DataFetcher:
         start_ts: Optional[int], end_ts: Optional[int],
     ) -> bool:
         """
-        Scan mode: lặp KHÔNG giới hạn scan dimension → fetch → flush, dừng khi
-        "không còn gì để fetch": (1) scan trả 0 nến thiếu, hoặc (2) sau 1 lượt
-        fetch số nến thiếu không giảm (API không cấp thêm → gap nguồn).
-        Async: scan + flush (TileDB blocking) chạy qua _to_io (executor riêng).
+        Scan mode: loop without an iteration limit, scanning the dimension -> fetching -> flushing until
+        there is "nothing left to fetch": (1) the scan returns no missing candles, or (2) after a fetch,
+        the missing count does not decrease (the API provides no more data -> a source gap).
+        Async: scan and flush (blocking TileDB calls) run through _to_io (dedicated executor).
         """
         array_path = build_array_path(market_category, symbol_category, symbol)
         queue_key = (market_category, symbol_category, symbol, timeframe)
@@ -773,7 +774,7 @@ class DataFetcher:
                 array_path, timeframe, end_ts, start_ts,
             )
             if intervals is None or len(intervals) == 0:
-                logger.info(f"{symbol} ({timeframe}): đầy đủ, không còn nến thiếu (sau {attempt-1} lượt fetch)")
+                logger.info(f"{symbol} ({timeframe}): complete, no missing candles (after {attempt-1} fetches)")
                 return True
 
             n_missing = self._count_missing_candles(intervals, timeframe)
@@ -782,13 +783,13 @@ class DataFetcher:
 
             if prev_missing is not None and n_missing >= prev_missing:
                 logger.warning(
-                    f"{symbol} ({timeframe}): còn {n_missing} nến thiếu nhưng API "
-                    f"không cấp thêm → HẾT thứ để fetch, dừng"
+                    f"{symbol} ({timeframe}): {n_missing} candles still missing, but the API "
+                    f"provided no more data; nothing left to fetch, stopping"
                 )
                 return any_ok
 
             if attempt > 1:
-                logger.info(f"{symbol} ({timeframe}) lượt {attempt}: còn {n_missing} nến thiếu → fetch tiếp")
+                logger.info(f"{symbol} ({timeframe}) attempt {attempt}: {n_missing} candles still missing; fetching more")
             prev_missing = n_missing
 
             ok = await self._fetch_and_queue_data(
@@ -806,10 +807,10 @@ class DataFetcher:
         fetch_intervals: Optional[np.ndarray] = None,
     ) -> bool:
         """
-        Lấy intervals cần fetch, thử từng variant qua async batch.
-        fetch_intervals: nếu None → tự quét (cache 1 lượt); nếu truyền vào →
-        dùng thẳng (vòng lặp scan mode đã quét sẵn, tránh quét 2 lần).
-        Async: scan TileDB qua to_thread; fetch qua session chung.
+        Get intervals to fetch and try each variant through an async batch.
+        fetch_intervals: if None, scan automatically (one cache pass); if supplied,
+        use it directly (scan mode already scanned, so avoid scanning twice).
+        Async: scan TileDB through to_thread; fetch through the shared session.
         """
         array_path = build_array_path(market_category, symbol_category, symbol)
 
@@ -819,7 +820,7 @@ class DataFetcher:
                 array_path, timeframe, end_ts, start_ts,
             )
         if fetch_intervals is None or len(fetch_intervals) == 0:
-            logger.info(f"Không cần fetch {symbol} ({timeframe}), đã cập nhật")
+            logger.info(f"No fetch needed for {symbol} ({timeframe}); already up to date")
             return True
 
         # Variants — _VARIANT_LOOKUP O(1)
@@ -834,29 +835,29 @@ class DataFetcher:
         queue_key = (market_category, symbol_category, symbol, timeframe)
         config_start_ts = self.timestamp_scanner.calc_tf._calculate_start_ts()
 
-        # Điều chỉnh interval đầu nếu start_ts (binary search mốc) sớm hơn
-        # fetch_intervals là ndarray (N,2) int64
+        # Adjust the first interval if start_ts (from binary search) is earlier.
+        # fetch_intervals is an ndarray (N,2) int64.
         adjusted_intervals = fetch_intervals
         if start_ts is not None and len(adjusted_intervals) > 0:
             first_start = int(adjusted_intervals[0][0])
             first_end = int(adjusted_intervals[0][1])
             if (first_start <= config_start_ts or first_start == 0) and start_ts < first_start:
-                logger.info(f"Điều chỉnh interval đầu: {start_ts} → {first_end}")
+                logger.info(f"Adjusting the first interval: {start_ts} -> {first_end}")
                 adjusted_intervals = adjusted_intervals.copy()
                 adjusted_intervals[0, 0] = start_ts
 
         for variant in all_variants:
-            logger.info(f"Thử variant {variant} cho {symbol} trên {exchange}")
+            logger.info(f"Trying variant {variant} for {symbol} on {exchange}")
             success = await self._fetch_intervals_async(
                 exchange, variant, timeframe, adjusted_intervals, queue_key, symbol,
             )
             if success:
                 ExchangeURLBuilder.update_successful_symbol(exchange, symbol, variant)
                 size = self.tensor_buffer.buffer_sizes.get(queue_key, 0)
-                logger.info(f"Đã fetch {size} nến {symbol} ({timeframe}), chờ flush")
+                logger.info(f"Fetched {size} candles for {symbol} ({timeframe}); waiting to flush")
                 return True
 
-        logger.error(f"Thử {len(all_variants)} variants cho {symbol} không thành công")
+        logger.error(f"All {len(all_variants)} variants failed for {symbol}")
         return False
 
     async def _fetch_intervals_async(
@@ -867,7 +868,7 @@ class DataFetcher:
         try:
             exchange_config = EXCHANGE_CONFIGS.get(exchange, {})
             if not exchange_config:
-                logger.error(f"Không có config exchange {exchange}")
+                logger.error(f"No config found for exchange {exchange}")
                 return False
 
             request_limit = (
@@ -877,14 +878,14 @@ class DataFetcher:
             tf_minutes = TIMEFRAMES.get(timeframe, {}).get("minutes", 60)
             interval_ms = request_limit * tf_minutes * 60 * 1000
 
-            # Build URL + base params 1 lần — chỉ start/end thay đổi per chunk
+            # Build the URL and base params once; only start/end change per chunk.
             url, base_params = ExchangeURLBuilder.get_request_params(
                 exchange=exchange, symbol=variant, timeframe=timeframe,
                 start_ts=int(fetch_intervals[0][0]), end_ts=int(fetch_intervals[0][1]),
                 limit=request_limit,
             )
             if not url:
-                logger.warning(f"Không build được URL variant {variant}")
+                logger.warning(f"Could not build a URL for variant {variant}")
                 return False
 
             ts_format = _EXCHANGE_TS_FORMAT.get(exchange, "milliseconds")
@@ -892,7 +893,7 @@ class DataFetcher:
             start_key = next((k for k, v in params_cfg.items() if v.get("value") == "{start}"), None)
             end_key = next((k for k, v in params_cfg.items() if v.get("value") == "{end}"), None)
 
-            # Build request batch — chunk mỗi interval, chỉ update start/end
+            # Build the request batch — chunk each interval and update only start/end.
             request_batch: List[Tuple[str, dict, dict]] = []
             for row in fetch_intervals:
                 interval_start_ts = int(row[0])
@@ -918,34 +919,34 @@ class DataFetcher:
             if not request_batch:
                 return False
 
-            logger.info(f"Chuẩn bị {len(request_batch)} requests cho {symbol}")
+            logger.info(f"Prepared {len(request_batch)} requests for {symbol}")
 
             # Session + semaphore + pacer GLOBAL per-exchange — 1 event loop chung,
-            # KHÔNG tạo loop/session riêng nữa (diệt DNS storm + reuse connection)
+            # Do NOT create a separate loop/session (prevents DNS storms and reuses connections).
             session, semaphore, pacer = await self._get_http(exchange)
             all_candles = await self.async_batcher.fetch_batch(
                 request_batch, session, semaphore, pacer
             )
 
             if len(all_candles) == 0:
-                logger.warning(f"Không có nến từ {len(request_batch)} requests cho {symbol}")
+                logger.warning(f"No candles received from {len(request_batch)} requests for {symbol}")
                 return False
 
-            logger.info(f"Nhận {len(all_candles)} nến từ {len(request_batch)} requests")
+            logger.info(f"Received {len(all_candles)} candles from {len(request_batch)} requests")
             self.tensor_buffer.add_candles(queue_key, all_candles)
             return True
 
         except Exception as e:
-            logger.error(f"Lỗi _fetch_intervals_async: {e}")
+            logger.error(f"_fetch_intervals_async failed: {e}")
             return False
 
     # ── Orchestrators Phase 1 — 1 EVENT LOOP CHUNG, fetch theo SYMBOL ───────────
 
     def precompute_earliest(self) -> None:
         """
-        Pre-pass (SYNC) tính mốc data start sớm nhất cho mọi symbol active — chỉ khi fetch_all.
-        Chạy TRƯỚC asyncio.run() nên binary-search GIỮ NGUYÊN (tuần tự từng symbol,
-        không deadlock); kết quả nạp vào symbol_data_start_cache để run_phase1 dùng.
+        Synchronous pre-pass to find the earliest data start for every active symbol — only when fetch_all is enabled.
+        Runs BEFORE asyncio.run(), so binary search remains unchanged (sequential per symbol, no deadlock);
+        results are stored in symbol_data_start_cache for run_phase1.
         """
         if not _FETCH_ALL_ACTIVE:
             return
@@ -967,43 +968,43 @@ class DataFetcher:
 
     async def _setup_phase1(self) -> None:
         """
-        Cold-start Phase 1 — chạy 1 LẦN: tính active_tfs, tạo + prime 2 executor,
-        set default executor (DNS), prewarm DNS. Continuous gọi 1 lần đầu run rồi tái
-        dùng xuyên suốt; one-shot run_phase1 gọi rồi teardown ngay sau 1 lượt fetch.
+        Phase 1 cold-start — run ONCE: compute active_tfs, create and prime two executors,
+        set the default executor (DNS), and prewarm DNS. Continuous mode calls this once at run start
+        and reuses resources throughout; one-shot run_phase1 tears them down after one fetch pass.
         """
         self._active_tfs = [tf for tf, td in TIMEFRAMES.items() if td.get("active", False)]
         if not self._active_tfs:
-            logger.info("Không có timeframe nào active")
+            logger.info("No active timeframes")
             return
 
         loop = asyncio.get_running_loop()
 
-        # Executor RIÊNG cho TileDB blocking (scan/flush) — KHÔNG dùng default executor.
+        # Dedicated executor for blocking TileDB operations (scan/flush) — do NOT use the default executor.
         n_io = max(8, len(self._active_tfs) * 2)
         self._io_executor = ThreadPoolExecutor(max_workers=n_io, thread_name_prefix="tiledb_io")
 
-        # Executor RIÊNG cho aiohttp DNS getaddrinfo (đặt làm default executor của loop).
+        # Dedicated executor for aiohttp DNS getaddrinfo (set as the loop's default executor).
         n_dns = 8
         self._dns_executor = ThreadPoolExecutor(max_workers=n_dns, thread_name_prefix="aiohttp_dns")
         loop.set_default_executor(self._dns_executor)
 
-        # PRIME cả 2: start sẵn toàn bộ worker TRƯỚC khi fetch (lúc chưa có log contention)
-        # → trong vòng fetch, submit chỉ tái dùng worker, KHÔNG bao giờ thread.start() block loop.
+        # PRIME both: start all workers BEFORE fetching (before log contention).
+        # During fetch, submissions then reuse workers; thread.start() never blocks the loop.
         self._prime_executor(self._io_executor, n_io)
         self._prime_executor(self._dns_executor, n_dns)
-        logger.info(f"Đã prime executor: io={n_io} worker, dns={n_dns} worker")
+        logger.info(f"Primed executors: io={n_io} workers, dns={n_dns} workers")
 
-        self._prewarm_dns()   # ấm OS DNS cache trước khi fetch
+        self._prewarm_dns()   # Warm the OS DNS cache before fetching.
 
     def consume_consolidate_flag(self) -> bool:
-        """Trả + reset cờ 'có ghi nến mới'. True ⇒ cần consolidate gộp fragment; False ⇒ bỏ qua."""
+        """Return and reset the 'new candles written' flag. True means consolidate fragments; False means skip."""
         if self._consolidate_dirty:
             self._consolidate_dirty = False
             return True
         return False
 
     async def _teardown_phase1(self) -> None:
-        """Đóng session + shutdown executor (continuous: lúc thoát; one-shot: ngay sau 1 lượt fetch)."""
+        """Close the session and shut down executors (continuous: on exit; one-shot: after one fetch pass)."""
         await self._close_http()
         if self._io_executor is not None:
             self._io_executor.shutdown(wait=False)
@@ -1018,9 +1019,9 @@ class DataFetcher:
 
     async def run_phase1(self) -> None:
         """
-        Phase 1 one-shot (api_fetch.main): setup → 1 lượt fetch → teardown, trong 1 event loop chung.
-        Continuous mode KHÔNG dùng hàm này — nó lái _setup_phase1/_fetch_pass/_teardown_phase1
-        trên 1 loop BỀN (tái dùng executor/session/DNS xuyên suốt, không build lại mỗi chu kỳ).
+        One-shot Phase 1 (api_fetch.main): setup -> one fetch pass -> teardown, within one shared event loop.
+        Continuous mode does NOT use this method; it drives _setup_phase1/_fetch_pass/_teardown_phase1
+        on one PERSISTENT loop (reusing executor/session/DNS throughout instead of rebuilding each cycle).
         """
         await self._setup_phase1()
         try:
@@ -1030,10 +1031,10 @@ class DataFetcher:
 
     async def _fetch_pass(self) -> None:
         """
-        1 LƯỢT fetch toàn bộ symbol × TF active trong loop chung (đã _setup_phase1 sẵn).
-        Duyệt từng SYMBOL; với mỗi symbol asyncio.gather toàn bộ TF active CHẠY SONG SONG
-        (session/semaphore/pacer GLOBAL per-exchange). Mỗi TF tự flush key của mình.
-        Continuous gọi lặp mỗi chu kỳ; one-shot gọi 1 lần qua run_phase1.
+        Fetch all active symbol × TF pairs in one pass on the shared loop (_setup_phase1 is already complete).
+        Iterate by SYMBOL; for each symbol, asyncio.gather runs every active TF IN PARALLEL
+        (session/semaphore/pacer GLOBAL per exchange). Each TF flushes its own key.
+        Continuous mode repeats this each cycle; one-shot calls it once through run_phase1.
         """
         active_tfs = self._active_tfs
         if not active_tfs:
@@ -1049,26 +1050,26 @@ class DataFetcher:
                     if not symbol_info.get("active", False):
                         continue
 
-                    # P3.13: isolation — 1 symbol lỗi KHÔNG làm sập cả run
+                    # P3.13: isolate failures — one symbol error must NOT crash the entire run.
                     try:
                         exchange = self._find_suitable_exchange(symbol_pair)
                         if not exchange:
-                            logger.warning(f"Không tìm thấy exchange cho {symbol_pair}, bỏ qua")
+                            logger.warning(f"No exchange found for {symbol_pair}; skipping")
                             continue
 
                         if _FETCH_ALL_ACTIVE:
                             start_ts = self.symbol_data_start_cache.get(f"{exchange}_{symbol_pair}")
                             if start_ts is None:
-                                logger.warning(f"Không có mốc earliest cho {symbol_pair}, bỏ qua")
+                                logger.warning(f"No earliest timestamp found for {symbol_pair}; skipping")
                                 continue
                         else:
                             start_ts = self.timestamp_scanner.calc_tf._calculate_start_ts()
 
-                        await self._ram_guard(f"trước symbol {symbol_pair}")   # P3.14
+                        await self._ram_guard(f"before symbol {symbol_pair}")   # P3.14
 
                         logger.info(
-                            f"Symbol {symbol_pair}: fetch {len(active_tfs)} TF song song "
-                            f"(1 loop chung) — {', '.join(active_tfs)}"
+                            f"Symbol {symbol_pair}: fetching {len(active_tfs)} TFs in parallel "
+                            f"(one shared loop) — {', '.join(active_tfs)}"
                         )
                         results = await asyncio.gather(
                             *[
@@ -1085,45 +1086,45 @@ class DataFetcher:
                                 logger.error(f"{symbol_pair} ({tf_name}): {res}")
                             else:
                                 logger.info(f"{symbol_pair} ({tf_name})")
-                        logger.info(f"Hoàn thành symbol {symbol_pair}")
+                            logger.info(f"Completed symbol {symbol_pair}")
                     except Exception as e:
-                        logger.error(f"Symbol {symbol_pair} lỗi → bỏ qua, KHÔNG sập run: {e}")
+                        logger.error(f"Symbol {symbol_pair} failed; skipping without crashing the run: {e}")
                     finally:
-                        # A3: ghi cache RAM xuống file cuối mỗi symbol (an toàn nếu crash sau đó)
+                        # A3: write the in-memory cache to disk after each symbol (safe if a crash occurs later).
                         await self._to_io(self.cache_manager.flush)
 
     def fetch_data_by_intervals(self) -> None:
-        """Phase 1 entry — precompute earliest (sync) rồi chạy 1 event loop chung."""
-        logger.info("PHASE 1 — 1 EVENT LOOP CHUNG, fetch theo symbol")
+        """Phase 1 entry — precompute earliest synchronously, then run one shared event loop."""
+        logger.info("PHASE 1 — ONE SHARED EVENT LOOP, fetch by symbol")
         self.precompute_earliest()
         asyncio.run(self.run_phase1())
 
     # ══════════════════════════════════════════════════════════════════════════
-    # Phase 2 — Aggregate custom timeframes (chỉ chạy sau Phase 1 done)
+    # Phase 2 — Aggregate custom timeframes (runs only after Phase 1 completes).
     # ══════════════════════════════════════════════════════════════════════════
 
     def aggregate_custom_timeframes(self) -> None:
-        logger.info("Bắt đầu tổng hợp custom timeframes...")
+        logger.info("Starting custom-timeframe aggregation...")
         if not CUSTOM_TIMEFRAMES.get("enable", False):
-            logger.info("Custom timeframes tắt, bỏ qua")
+            logger.info("Custom timeframes are disabled; skipping")
             return
 
         if _MF_ACTIVE:
-            logger.info("CHẾ ĐỘ MULTI AGGREGATE")
+            logger.info("MULTI AGGREGATION MODE")
             self._aggregate_custom_timeframes_multi_threaded()
         else:
-            logger.info("CHẾ ĐỘ SEQUENTIAL AGGREGATE")
+            logger.info("SEQUENTIAL AGGREGATION MODE")
             self._aggregate_custom_timeframes_sequential()
 
-        logger.info("Hoàn thành tổng hợp custom timeframes")
+        logger.info("Custom-timeframe aggregation completed")
 
     def _build_source_to_tasks(self) -> Dict[Tuple, List[Tuple[str, np.ndarray]]]:
         """
-        Build {source_key: [(custom_tf, intervals), ...]} với conflict resolution.
+        Build {source_key: [(custom_tf, intervals), ...]} with conflict resolution.
         source_key = (market_category, symbol_category, symbol, source_timeframe)
         """
         source_to_tasks: Dict[Tuple, List[Tuple[str, np.ndarray]]] = defaultdict(list)
-        current_time = self._calculate_time_range  # method reference, gọi per TF
+        current_time = self._calculate_time_range  # Method reference, called per TF.
 
         for market_category, market_data in SYMBOLS_CONFIG["market"].items():
             if not market_data.get("active", False):
@@ -1157,7 +1158,7 @@ class DataFetcher:
                     for custom_tf, custom_tf_data in active_custom_tfs.items():
                         source_timeframe = custom_tf_data.get("source")
                         if not source_timeframe:
-                            logger.error(f"Custom {custom_tf} không có source")
+                            logger.error(f"Custom timeframe {custom_tf} has no source")
                             continue
 
                         end_ts = current_time(custom_tf)
@@ -1165,12 +1166,12 @@ class DataFetcher:
                             array_path, custom_tf, end_ts, start_ts=symbol_earliest_ts,
                         )
                         if aggregation_intervals is None or len(aggregation_intervals) == 0:
-                            logger.debug(f"{symbol_pair} ({custom_tf}): đầy đủ, skip")
+                            logger.debug(f"{symbol_pair} ({custom_tf}): complete; skipping")
                             continue
 
                         logger.info(
                             f"{symbol_pair} ({custom_tf}): "
-                            f"{len(aggregation_intervals)} khoảng cần aggregate"
+                            f"{len(aggregation_intervals)} intervals to aggregate"
                         )
                         source_key = (market_category, symbol_category, symbol_pair, source_timeframe)
                         source_to_tasks[source_key].append((custom_tf, aggregation_intervals))
@@ -1178,9 +1179,9 @@ class DataFetcher:
         return source_to_tasks
 
     def _aggregate_custom_timeframes_sequential(self) -> None:
-        """Sequential: source-grouped, sort theo TF tăng dần."""
+        """Sequential: group by source and sort by ascending TF."""
         source_to_tasks = self._build_source_to_tasks()
-        logger.info(f"{len(source_to_tasks)} sources cần query")
+        logger.info(f"{len(source_to_tasks)} sources to query")
 
         def get_source_priority(source_key: Tuple) -> int:
             _, _, _, source_timeframe = source_key
@@ -1194,39 +1195,39 @@ class DataFetcher:
             logger.info(f"{'='*80}")
             self._aggregate_source_task(source_key, tasks)
 
-            # Flush sau mỗi source — cache update + free buffer
+            # Flush after each source — update the cache and free the buffer.
             if self.tensor_buffer.get_all_keys():
                 logger.info(f"Flush source {source_key[3]}")
                 self._flush_to_db()
 
-        logger.info(f"HOÀN THÀNH sequential aggregate: {len(sorted_sources)} sources")
+        logger.info(f"SEQUENTIAL AGGREGATION COMPLETE: {len(sorted_sources)} sources")
 
     def _get_agg_executor(self, workers: int) -> ThreadPoolExecutor:
         """
-        Pool TÁI DÙNG cho aggregate — thay cho `ThreadPoolExecutor` dựng mới mỗi layer,
-        mỗi chu kỳ (thread churn ⇒ arena churn ⇒ RSS ratchet khi treo lâu).
+        REUSED aggregation pool — replaces creating a new `ThreadPoolExecutor` for every layer
+        and cycle (thread churn -> arena churn -> RSS ratcheting during long runs).
 
-        Ngữ nghĩa concurrency GIỮ NGUYÊN: submit N task vào pool có max_workers ≥ N chạy
-        song song y hệt pool dựng riêng cỡ N. Chỉ dựng lại khi layer cần NHIỀU worker hơn
-        pool hiện có → sau vài chu kỳ pool hội tụ về layer lớn nhất và hết churn.
-        Chế độ limited: workers đã bị `min(_MF_MAX_WORKERS, layer_size)` chặn ở caller nên
-        pool không bao giờ vượt trần cấu hình.
+        Concurrency semantics are UNCHANGED: submitting N tasks to a pool with max_workers >= N
+        runs them in parallel just as a dedicated N-sized pool did. Rebuild only when a layer needs
+        MORE workers than the current pool; after a few cycles the pool converges to the largest layer
+        and churn stops. In limited mode, the caller caps workers with `min(_MF_MAX_WORKERS, layer_size)`,
+        so the pool never exceeds the configured limit.
         """
         need = max(1, workers)
         ex = self._agg_executor
         if ex is not None and self._agg_workers >= need:
             return ex
         if ex is not None:
-            ex.shutdown(wait=True)   # layer trước đã xong (as_completed duyệt hết) → an toàn
+            ex.shutdown(wait=True)   # The previous layer is complete (as_completed exhausted); safe to shut down.
         self._agg_executor = ThreadPoolExecutor(max_workers=need, thread_name_prefix="agg")
         self._agg_workers = need
         return self._agg_executor
 
     def _aggregate_custom_timeframes_multi_threaded(self) -> None:
-        """Multi: dependency layers, parallel trong layer, sequential giữa layers."""
+        """Multi: dependency layers, parallel within each layer, sequential between layers."""
         source_to_tasks = self._build_source_to_tasks()
         if not source_to_tasks:
-            logger.info("Không có source nào cần aggregate")
+            logger.info("No sources need aggregation")
             return
 
         total_sources = len(source_to_tasks)
@@ -1249,8 +1250,8 @@ class DataFetcher:
                 executor.submit(self._aggregate_source_task, sk, source_to_tasks[sk]): sk
                 for sk in layer_sources
             }
-            # as_completed duyệt HẾT future của layer → vẫn là rào chắn giữa 2 layer y hệt
-            # lúc thoát `with ThreadPoolExecutor(...)`, chỉ khác là pool không bị hủy.
+            # Exhausting as_completed still provides the same barrier between layers as leaving
+            # `with ThreadPoolExecutor(...)`; the only difference is that the pool is retained.
             for fut in as_completed(future_to_source):
                 source_key = future_to_source[fut]
                 layer_completed += 1
@@ -1268,20 +1269,20 @@ class DataFetcher:
                         f"{source_key[2]} ({source_key[3]}): {e}"
                     )
 
-            # Flush sau mỗi layer
+            # Flush after each layer.
             if self.tensor_buffer.get_all_keys():
                 logger.info(f"Flush Layer {layer_idx}")
                 self._flush_to_db()
 
         logger.info(
-            f"HOÀN THÀNH multi aggregate: {total_completed}/{total_sources} sources, "
+            f"MULTI AGGREGATION COMPLETE: {total_completed}/{total_sources} sources, "
             f"{len(execution_layers)} layers"
         )
 
     def _aggregate_source_task(
         self, source_key: Tuple, tasks: List[Tuple[str, np.ndarray]],
     ) -> bool:
-        """Worker — query source 1 lần, reuse cho tất cả custom TFs từ source đó."""
+        """Worker — query a source once and reuse it for all custom TFs derived from that source."""
         try:
             market_category, symbol_category, symbol_pair, source_timeframe = source_key
             custom_tf_names = [tf for tf, _ in tasks]
@@ -1290,11 +1291,11 @@ class DataFetcher:
                 f"{len(tasks)} custom: {', '.join(custom_tf_names)}"
             )
 
-            # P5: TÍNH TRƯỚC slot custom dựng được (rẻ, KHÔNG query DB) để bó sát phạm vi
-            # query source. Interval phantom (vùng không có slot, vd gap trước nến custom
-            # đầu) hoặc slot chưa đóng → rỗng → KHÔNG kéo merged_start về tận config_start.
+            # P5: PRECOMPUTE buildable custom slots (cheap, NO database query) to narrow the source query range.
+            # Phantom intervals (ranges with no slots, e.g. a gap before the first custom candle) or unclosed
+            # slots are empty; do NOT pull merged_start all the way back to config_start.
             calc   = self.timestamp_scanner.calc_tf
-            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)   # chặn trên: slot ĐÃ ĐÓNG
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)   # Upper bound: slots already closed.
 
             slot_min = slot_max = None
             max_target_ms = 0
@@ -1311,16 +1312,16 @@ class DataFetcher:
                 slot_min = lo if slot_min is None else min(slot_min, lo)
                 slot_max = hi if slot_max is None else max(slot_max, hi)
 
-            # Không có slot custom nào dựng được → KHỎI query source (hết phí query cả trăm nến)
+            # No custom slots can be built; skip the source query (avoid querying hundreds of candles for nothing).
             if slot_min is None:
                 logger.info(
-                    f"{symbol_pair} ({source_timeframe}): không có slot custom mới cần dựng "
-                    f"→ bỏ qua query source"
+                    f"{symbol_pair} ({source_timeframe}): no new custom slots to build; "
+                    f"skipping the source query"
                 )
                 return False
 
-            # Query source bó sát [slot_min, slot_max + target] — đủ phủ cửa sổ mọi slot cần dựng.
-            # _aggregate_candles_batch_numpy vẫn lọc theo filter_intervals gốc → OUTPUT y hệt.
+            # Query the source within [slot_min, slot_max + target], which covers every slot to build.
+            # _aggregate_candles_batch_numpy still filters by the original filter_intervals, so OUTPUT is identical.
             merged_start   = slot_min
             merged_end_src = slot_max + max_target_ms
 
@@ -1330,10 +1331,10 @@ class DataFetcher:
                 array_path, source_minutes, merged_start, merged_end_src,
             )
             if len(source_array) == 0:
-                logger.warning(f"Không có source data {symbol_pair} ({source_timeframe})")
+                logger.warning(f"No source data for {symbol_pair} ({source_timeframe})")
                 return False
 
-            logger.info(f"Query {len(source_array)} nến source (bó sát {len(tasks)} custom TF)")
+            logger.info(f"Queried {len(source_array)} source candles (narrowly scoped for {len(tasks)} custom TFs)")
 
             aggregated_count = 0
             for custom_tf, aggregation_intervals in tasks:
@@ -1344,26 +1345,26 @@ class DataFetcher:
                     aggregation_intervals=aggregation_intervals,
                 )
                 if len(aggregated_data) == 0:
-                    logger.debug(f"  - {custom_tf}: không nến mới")
+                    logger.debug(f"  - {custom_tf}: no new candles")
                     continue
 
                 queue_key = (market_category, symbol_category, symbol_pair, custom_tf)
                 self.tensor_buffer.add_candles(queue_key, aggregated_data)
                 aggregated_count += 1
-                logger.info(f"  {custom_tf}: {len(aggregated_data)} nến mới")
+                logger.info(f"  {custom_tf}: {len(aggregated_data)} new candles")
 
-            logger.info(f"Aggregate {aggregated_count}/{len(tasks)} custom TFs từ source")
+            logger.info(f"Aggregated {aggregated_count}/{len(tasks)} custom TFs from the source")
             return aggregated_count > 0
 
         except Exception as e:
-            logger.error(f"Lỗi _aggregate_source_task: {e}")
+            logger.error(f"_aggregate_source_task failed: {e}")
             return False
 
     def _build_dependency_layers(
         self, source_to_tasks: Dict[Tuple, List],
     ) -> List[List[Tuple]]:
         """
-        Xây dependency layers — regular TF = level 0, custom = level(source) + 1.
+        Build dependency layers — regular TF = level 0, custom TF = level(source) + 1.
         Iterative DAG resolution.
         """
         active_custom_tfs = {
@@ -1404,7 +1405,7 @@ class DataFetcher:
             level = timeframe_levels.get(source_timeframe, 0)
             level_to_sources[level].append(source_key)
 
-        # Sort sources trong mỗi level theo TF minutes
+        # Sort sources within each level by TF minutes.
         def get_source_minutes(source_key: Tuple) -> int:
             _, _, _, source_timeframe = source_key
             return self.timestamp_scanner.calc_tf._get_timeframe_minutes(source_timeframe)
@@ -1425,8 +1426,8 @@ class DataFetcher:
     # ══════════════════════════════════════════════════════════════════════════
 
     def consolidate_all_arrays(self) -> None:
-        """Consolidate tất cả arrays 1 lần cuối — gộp fragments."""
-        logger.info("Consolidate tất cả arrays...")
+        """Consolidate all arrays once at the end to merge fragments."""
+        logger.info("Consolidating all arrays...")
         arrays_to_consolidate: set[str] = set()
 
         for market_category, market_data in SYMBOLS_CONFIG["market"].items():
@@ -1445,15 +1446,15 @@ class DataFetcher:
         for array_path in arrays_to_consolidate:
             self.db_manager.consolidate_array(array_path)
 
-        logger.info(f"Đã consolidate {len(arrays_to_consolidate)} arrays")
+        logger.info(f"Consolidated {len(arrays_to_consolidate)} arrays")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Logging non-blocking — QueueHandler → 1 QueueListener thread (C-core picologging)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Mọi logger module chuyển sang emit qua queue (thread-safe, tức thì) → 1 listener
-# thread ghi terminal → KHÔNG còn nhiều thread cùng emit picologging (diệt deadlock).
+# Route every module logger through a queue (thread-safe, immediate) to one listener
+# thread that writes to the terminal. Multiple threads no longer emit picologging directly (prevents deadlocks).
 _LOG_NAMES = (
     'api_fetch', 'database', 'cache_timestamp', 'exchange_utils',
     'timestamp_scanner', 'Calculate_Tf_And_CustomTF',
@@ -1462,10 +1463,10 @@ _LOG_NAMES = (
 
 def _setup_nonblocking_logging() -> QueueListener:
     """
-    Định tuyến mọi logger module qua QueueHandler (C-ext) → 1 QueueListener thread.
-    queue.SimpleQueue: lõi C `_queue`, thread-safe, không lock python thuần — chỉ
-    tải log record (text), KHÔNG đụng mảng nến/zero-copy. Diệt deadlock picologging
-    đa luồng (worker chỉ put, 1 listener ghi stdout). Vẫn ra terminal, không file.
+    Route all module loggers through QueueHandler (C extension) to one QueueListener thread.
+    queue.SimpleQueue uses the C `_queue` implementation, is thread-safe, and avoids Python-level locks;
+    it carries only log records (text) and NEVER touches candle arrays or zero-copy data. Prevents
+    multithreaded picologging deadlocks (workers only put; one listener writes to stdout). Terminal only, no file.
     """
     log_queue: queue.SimpleQueue = queue.SimpleQueue()
 
@@ -1480,7 +1481,7 @@ def _setup_nonblocking_logging() -> QueueListener:
     qh = QueueHandler(log_queue)
     for name in _LOG_NAMES:
         lg = logging.getLogger(name)
-        for h in list(lg.handlers):      # bỏ StreamHandler cũ (emit đa luồng)
+        for h in list(lg.handlers):      # Remove old StreamHandlers (direct multi-threaded emission).
             lg.removeHandler(h)
         lg.addHandler(qh)
         lg.setLevel(logging.INFO)
@@ -1496,13 +1497,13 @@ def _setup_nonblocking_logging() -> QueueListener:
 
 def main():
     """
-    Pipeline 2 phase:
-    Phase 1: fetch tất cả symbols × regular TFs → wait done
-    Phase 2: aggregate custom TFs (chỉ chạy khi Phase 1 hoàn tất hẳn)
-    Cuối: consolidate
+    Two-phase pipeline:
+    Phase 1: fetch all symbols × regular TFs and wait for completion.
+    Phase 2: aggregate custom TFs (runs only after Phase 1 fully completes).
+    Finally: consolidate.
     """
-    log_listener = _setup_nonblocking_logging()   # logging non-blocking TRƯỚC mọi việc
-    logger.info("Bắt đầu pipeline fetch data")
+    log_listener = _setup_nonblocking_logging()   # Enable non-blocking logging BEFORE doing any work.
+    logger.info("Starting data-fetch pipeline")
     fetcher = DataFetcher()
 
     fetcher.db_manager.create_database_structure()
@@ -1514,18 +1515,18 @@ def main():
         logger.info("=== Phase 2: AGGREGATE CUSTOM TF ===")
         fetcher.aggregate_custom_timeframes()
     finally:
-        fetcher.cache_manager.flush()   # A3: ghi cache RAM xuống file lần cuối (an toàn)
-        if fetcher.consume_consolidate_flag():   # chỉ consolidate khi run có ghi nến mới
+        fetcher.cache_manager.flush()   # A3: write the in-memory cache to disk one final time (safe).
+        if fetcher.consume_consolidate_flag():   # Consolidate only if this run wrote new candles.
             fetcher.consolidate_all_arrays()
         else:
-            logger.info("Không có nến mới ghi → bỏ qua consolidate")
-        logger.info("Hoàn thành pipeline")
-        log_listener.stop()   # flush + dừng listener thread
+            logger.info("No new candles written; skipping consolidation")
+        logger.info("Pipeline completed")
+        log_listener.stop()   # Flush and stop the listener thread.
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        logger.critical(f"Lỗi nghiêm trọng: {e}")
+        logger.critical(f"Critical error: {e}")
         raise

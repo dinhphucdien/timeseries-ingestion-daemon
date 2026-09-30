@@ -4,7 +4,7 @@ from yaml import CSafeLoader
 from typing import Any
 
 # ─────────────────────────────────────────────
-# PATH HELPER — config nằm cùng thư mục này (indicators/config/)
+# PATH HELPER — config lives in this directory (indicators/config/)
 # ─────────────────────────────────────────────
 _CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -18,12 +18,12 @@ def get_indicators_config_path(filename: str) -> str:
 # GENERIC YAML LOADER (CSafeLoader = libyaml C core)
 # ─────────────────────────────────────────────
 def _load_yaml(filename: str) -> Any:
-    """Load YAML bằng CSafeLoader (libyaml C core). Chỉ gọi 1 lần khi load module."""
+    """Load YAML with CSafeLoader (libyaml C core). Called once when the module loads."""
     with open(get_indicators_config_path(filename), 'rb') as f:
         return yaml.load(f, Loader=CSafeLoader)
 
 # ─────────────────────────────────────────────
-# INDICATORS CONFIG — tham số từng indicator (lengths, mult, source)
+# INDICATORS CONFIG — parameters for each indicator (lengths, mult, source)
 # COMPUTE CONFIG    — dtype output
 # ─────────────────────────────────────────────
 INDICATORS_CONFIG = _load_yaml('indicators_config.yaml')

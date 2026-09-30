@@ -11,7 +11,7 @@ from ingestion.config_fetch_data import (
     HISTORICAL_DATA_CONFIG, SYMBOLS_CONFIG, DATABASE_STRUCTURE,
     DATABASE_ROOT_PATH, DB_GROUP_NAME, DB_GROUP_ROOT, build_array_path,
 )
-from ingestion.rwlock import write_lock   # flock EX: chặn reader (get_data) trong lúc consolidate+vacuum (race liên-process)
+from ingestion.rwlock import write_lock   # flock EX: block get_data readers during consolidate+vacuum (cross-process race)
 
 logger = logging.getLogger("database")
 logger.setLevel(logging.INFO)
@@ -25,11 +25,11 @@ if not logger.handlers:
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
 
-# ── Write rate config đọc 1 lần ở module level ────────────────────────────────
+# ── Read write-rate config once at module level ──────────────────────────────
 _WR                = HISTORICAL_DATA_CONFIG["write_rate"]
 _WR_UNLIMITED      = _WR["unlimited"]["value"]
-_WR_DEFAULT        = _WR["default"]["value"]      # nến/s khi dùng start_date
-_WR_FETCH_ALL      = _WR["fetch_all"]["value"]     # nến/s khi fetch_all
+_WR_DEFAULT        = _WR["default"]["value"]      # candles/s when using start_date
+_WR_FETCH_ALL      = _WR["fetch_all"]["value"]     # candles/s when fetch_all is enabled
 
 _MW                = HISTORICAL_DATA_CONFIG["multi_write"]
 _MW_ACTIVE         = _MW["active"]["value"]
@@ -38,7 +38,7 @@ _MW_MAX_WORKERS    = _MW["max_workers"]["value"]
 
 _FETCH_ALL_ACTIVE  = HISTORICAL_DATA_CONFIG["fetch_all"]["active"]["value"]
 
-# Pre-compute 1 lần — tránh ternary lặp lại ở _apply_write_rate + _log_write_mode
+# Pre-compute once to avoid repeating the ternary in _apply_write_rate and _log_write_mode.
 _WRITE_RATE        = _WR_FETCH_ALL if _FETCH_ALL_ACTIVE else _WR_DEFAULT
 
 
@@ -54,17 +54,17 @@ class DatabaseManager:
         self.calc_tf = calc_tf
         self.root_path = DATABASE_ROOT_PATH
         self._write_rate_logged = False
-        self._write_rate_lock   = threading.Lock()   # bảo vệ _write_rate_logged khỏi race
+        self._write_rate_lock   = threading.Lock()   # Protect _write_rate_logged from races.
 
-        # E2: cache các array đã xác nhận tồn tại — tránh tiledb.object_type() mỗi lần ghi
+        # E2: cache arrays confirmed to exist; avoid tiledb.object_type() on every write.
         self._existing_arrays: set[str] = set()
-        # P3.15: lock per-array-path — ghi cùng 1 array tuần tự (không conflict fragment),
-        # array khác (symbol khác) vẫn song song. _locks_guard bảo vệ dict.
+        # P3.15: per-array-path lock — serialize writes to the same array (no fragment conflicts),
+        # while writes to other arrays (other symbols) remain parallel. _locks_guard protects the dict.
         self._array_locks: dict[str, threading.Lock] = {}
         self._locks_guard  = threading.Lock()
-        # Pool ghi TÁI DÙNG — continuous flush mỗi TF mỗi chu kỳ, dựng pool mới mỗi lần
-        # = thread churn ⇒ arena glibc churn ⇒ RSS ratchet. Cỡ pool là HẰNG SỐ y hệt
-        # `ThreadPoolExecutor(max_workers=None|_MW_MAX_WORKERS)` cũ nên concurrency không đổi.
+        # REUSE the write pool — continuous mode flushes every TF each cycle; creating a pool each time
+        # causes thread churn, glibc arena churn, and RSS ratcheting. Pool size is the same CONSTANT as
+        # the previous `ThreadPoolExecutor(max_workers=None|_MW_MAX_WORKERS)`, so concurrency is unchanged.
         self._write_executor: ThreadPoolExecutor | None = None
         self._write_exec_guard = threading.Lock()
 
@@ -75,7 +75,7 @@ class DatabaseManager:
         self.ctx = tiledb.Ctx(config)
 
     def _get_array_lock(self, array_path: str) -> threading.Lock:
-        """Lấy/ tạo lock cho 1 array_path (P3.15) — đảm bảo ghi cùng array không đua nhau."""
+        """Get or create a lock for one array_path (P3.15) to prevent concurrent writes to the same array."""
         lock = self._array_locks.get(array_path)
         if lock is None:
             with self._locks_guard:
@@ -112,12 +112,12 @@ class DatabaseManager:
 
             if tiledb.object_type(root_path, ctx=self.ctx) != "group":
                 tiledb.group_create(root_path, ctx=self.ctx)
-                logger.info(f"Đã tạo group gốc: {root_path}")
+                logger.info(f"Created root group: {root_path}")
 
             for gp in group_paths:
                 if tiledb.object_type(gp, ctx=self.ctx) != "group":
                     tiledb.group_create(gp, ctx=self.ctx)
-                    logger.info(f"Đã tạo group: {gp}")
+                    logger.info(f"Created group: {gp}")
 
             array_paths = [
                 f"{root_path}/{mk}/{sk}/{ak}"
@@ -129,18 +129,18 @@ class DatabaseManager:
             def _check_and_create(path: str):
                 if tiledb.object_type(path, ctx=self.ctx) != "array":
                     self.create_symbol_array(path)
-                self._existing_arrays.add(path)   # E2: nạp cache array đã tồn tại
+                self._existing_arrays.add(path)   # E2: cache the existing array.
 
             with ThreadPoolExecutor(max_workers=8) as pool:
                 futures = {pool.submit(_check_and_create, p): p for p in array_paths}
                 for fut in as_completed(futures):
                     exc = fut.exception()
                     if exc:
-                        logger.error(f"Lỗi tạo array {futures[fut]}: {exc}")
+                        logger.error(f"Failed to create array {futures[fut]}: {exc}")
                         raise exc
 
         except Exception as e:
-            logger.error(f"Lỗi tạo database: {str(e)}")
+            logger.error(f"Failed to create database: {str(e)}")
             raise
 
     def create_symbol_array(self, array_path: str) -> None:
@@ -183,10 +183,10 @@ class DatabaseManager:
             )
 
             tiledb.Array.create(array_path, schema, ctx=self.ctx)
-            logger.info(f"Array 2D {array_path} đã được tạo")
+            logger.info(f"Created 2D array {array_path}")
 
         except Exception as e:
-            logger.error(f"Lỗi tạo array {array_path}: {str(e)}")
+            logger.error(f"Failed to create array {array_path}: {str(e)}")
             raise
 
     # ── Write helpers ──────────────────────────────────────────────────────────
@@ -194,8 +194,8 @@ class DatabaseManager:
     def _apply_write_rate(self, n_candles: int, write_duration: float,
                           symbol: str, timeframe_name: str) -> None:
         """
-        Log + sleep nếu cần để tuân thủ write_rate.
-        Chỉ gọi khi _WR_UNLIMITED = False.
+        Log and sleep if needed to comply with write_rate.
+        Called only when _WR_UNLIMITED = False.
         """
         write_speed = n_candles / write_duration if write_duration > 0 else 0
 
@@ -208,38 +208,37 @@ class DatabaseManager:
 
         actual_rate = n_candles / total_duration
         logger.info(
-            f"BATCH WRITE: {n_candles} candles cho {symbol} ({timeframe_name}) "
+            f"BATCH WRITE: {n_candles} candles for {symbol} ({timeframe_name}) "
             f"trong {total_duration:.3f}s "
-            f"(TileDB: {write_speed:.0f} c/s, Giới hạn: {actual_rate:.0f} c/s)"
+            f"(TileDB: {write_speed:.0f} c/s, limited to: {actual_rate:.0f} c/s)"
         )
 
     def _log_write_mode(self) -> None:
-        """Ghi log mode 1 lần duy nhất — thread-safe, double-checked locking."""
-        if self._write_rate_logged:          # fast path — không lock sau lần đầu
+        """Log the write mode once — thread-safe, double-checked locking."""
+        if self._write_rate_logged:          # Fast path — no lock after the first call.
             return
         with self._write_rate_lock:
-            if self._write_rate_logged:      # re-check trong lock tránh race
+            if self._write_rate_logged:      # Re-check under the lock to avoid a race.
                 return
             if _WR_UNLIMITED:
-                logger.info("Write mode: unlimited (không giới hạn tốc độ ghi)")
+                logger.info("Write mode: unlimited (no write-rate limit)")
             else:
-                logger.info(f"Write mode: limited — {_WRITE_RATE} nến/s")
+                logger.info(f"Write mode: limited — {_WRITE_RATE} candles/s")
             self._write_rate_logged = True
 
     def _write_single(self, array_path: str, timeframe_minutes: int,
                       candle_array: np.ndarray, symbol: str, timeframe_name: str,
                       timestamps_ms: np.ndarray) -> int:
         """
-        Ghi 1 array vào TileDB — column views contiguous, không copy thừa.
+        Write one array to TileDB using contiguous column views, without extra copies.
         candle_array: (N, 6) float64 [timestamp, open, high, low, close, volume]
-        timestamps_ms: (N,) int64 — truyền vào từ batch_insert_data, không recompute.
+        timestamps_ms: (N,) int64 — passed from batch_insert_data; do not recompute.
 
-        TileDB nhận buffer THEO CỘT và cần từng cột contiguous. candle_array tới đây
-        là C-order (np.array/np.concatenate ở tầng fetch đều trả C-order) nên
-        arr[:, k] bị strided → TileDB sẽ tự copy LẺ TỪNG CỘT. Vì vậy chuyển 1 lần
-        sang F-order và CHỈ 5 cột thực sự ghi (bỏ cột 0 = timestamp, đã có
-        timestamps_ms int64 riêng cho dimension): 1 cấp phát (N,5) duy nhất thay cho
-        5 lần copy rời rạc, sau đó mọi cột là view contiguous.
+        TileDB accepts buffers BY COLUMN and requires each column to be contiguous. candle_array arrives
+        in C-order (np.array/np.concatenate in the fetch layer both return C-order), so arr[:, k] is strided
+        and TileDB would make a separate copy for EACH COLUMN. Convert once to F-order and include only the
+        5 columns actually written (omit column 0 = timestamp, already provided separately as int64 for the
+        dimension): one (N,5) allocation instead of five separate copies, after which every column is a view.
         """
         cols = np.asfortranarray(candle_array[:, 1:6])
         timeframe_array = np.full(len(candle_array), timeframe_minutes, dtype=np.int32)
@@ -252,7 +251,7 @@ class DatabaseManager:
             'volume': cols[:, 4],
         }
 
-        # P3.15: serialize ghi CÙNG 1 array (không conflict fragment); array khác vẫn song song
+        # P3.15: serialize writes to the SAME array (no fragment conflicts); other arrays remain parallel.
         start_time = time.perf_counter()
         with self._get_array_lock(array_path):
             with tiledb.open(array_path, mode='w', ctx=self.ctx) as array:
@@ -263,7 +262,7 @@ class DatabaseManager:
         if _WR_UNLIMITED:
             write_speed = n / write_duration if write_duration > 0 else 0
             logger.info(
-                f"Batch write: {n} candles cho {symbol} ({timeframe_name}) "
+                f"Batch write: {n} candles for {symbol} ({timeframe_name}) "
                 f"trong {write_duration:.3f}s ({write_speed:.0f} candles/s)"
             )
         else:
@@ -289,28 +288,28 @@ class DatabaseManager:
 
             array_path = build_array_path(market_category, symbol_category, symbol)
 
-            # E2: chỉ object_type() lần đầu cho mỗi array → cache; bỏ syscall mỗi lần ghi
+            # E2: call object_type() once per array, then cache the result; avoid a syscall on every write.
             if array_path not in self._existing_arrays:
                 if tiledb.object_type(array_path, ctx=self.ctx) != "array":
-                    logger.warning(f"Array {array_path} chưa tồn tại, đang tạo mới...")
+                    logger.warning(f"Array {array_path} does not exist; creating it...")
                     self.create_symbol_array(array_path)
                 self._existing_arrays.add(array_path)
 
             timeframe_minutes = self.calc_tf._get_timeframe_minutes(timeframe_name)
             if timeframe_minutes == 0:
-                logger.error(f"Không tìm thấy minutes cho timeframe {timeframe_name}")
+                logger.error(f"No minutes found for timeframe {timeframe_name}")
                 return 0
 
-            # Dedup theo timestamp — tính 1 lần, tái dùng cho cả dedup lẫn write
+            # Deduplicate by timestamp — calculate once and reuse for both deduplication and writing.
             timestamps_ms = candle_array[:, 0].astype(np.int64)
             _, unique_indices = np.unique(timestamps_ms, return_index=True)
             if len(unique_indices) < len(candle_array):
                 logger.warning(
-                    f"Phát hiện {len(candle_array) - len(unique_indices)} "
-                    f"timestamps trùng lặp, đang loại bỏ..."
+                    f"Found {len(candle_array) - len(unique_indices)} "
+                    f"duplicate timestamps; removing them..."
                 )
                 candle_array  = candle_array[unique_indices]
-                timestamps_ms = timestamps_ms[unique_indices]   # slice, không recompute
+                timestamps_ms = timestamps_ms[unique_indices]   # Slice; do not recompute.
 
             self._log_write_mode()
             return self._write_single(
@@ -319,30 +318,30 @@ class DatabaseManager:
             )
 
         except Exception as e:
-            logger.error(f"Lỗi batch insert: {str(e)}")
+            logger.error(f"Batch insert failed: {str(e)}")
             raise
 
     def batch_insert_multi(self, tasks: list[tuple]) -> dict[str, int]:
         """
-        Ghi nhiều symbols đồng thời theo config multi_write.
+        Write multiple symbols concurrently according to the multi_write config.
 
         tasks: list of (market_category, symbol_category, symbol, timeframe_name, candle_array)
         Returns: dict {symbol: n_candles_written}
 
-        multi_write.active = false  → ghi tuần tự
-        multi_write.active = true:  → pool TÁI DÙNG (_get_write_executor), cỡ pool bằng
-            unlimited = true        → mặc định ThreadPoolExecutor: min(32, cpu_count + 4)
+        multi_write.active = false  => write sequentially
+        multi_write.active = true:  => REUSE the pool (_get_write_executor), with pool size:
+            unlimited = true        => ThreadPoolExecutor default: min(32, cpu_count + 4)
             unlimited = false       → multi_write.max_workers
         """
         results: dict[str, int] = {}
 
         if not _MW_ACTIVE:
-            # Tuần tự
+            # Sequential.
             for market_cat, sym_cat, symbol, tf_name, arr in tasks:
                 results[symbol] = self.batch_insert_data(market_cat, sym_cat, symbol, tf_name, arr)
             return results
 
-        # Song song — pool TÁI DÙNG (xem _get_write_executor)
+        # Parallel — REUSE the pool (see _get_write_executor).
         def _task(args):
             market_cat, sym_cat, symbol, tf_name, arr = args
             return symbol, self.batch_insert_data(market_cat, sym_cat, symbol, tf_name, arr)
@@ -354,17 +353,17 @@ class DatabaseManager:
             for fut in as_completed(futures):
                 exc = fut.exception()
                 if exc:
-                    # Cancel tất cả futures chưa start — giải phóng sớm, không chờ hết
+                    # Cancel all futures that have not started; release them early instead of waiting for all.
                     for f in futures:
                         f.cancel()
-                    logger.error(f"Lỗi ghi symbol {futures[fut]}: {exc}")
+                    logger.error(f"Failed to write symbol {futures[fut]}: {exc}")
                     failure = exc
                     break
                 symbol, n = fut.result()
                 results[symbol] = n
         finally:
-            # Pool sống tiếp nên phải TỰ join — giữ đúng ngữ nghĩa cũ: không có task ghi
-            # nào còn chạy nền sau khi hàm này trả về / ném lỗi.
+            # The pool stays alive, so explicitly join to preserve the previous behavior: no write task
+            # continues running in the background after this method returns or raises.
             futures_wait(futures)
 
         if failure is not None:
@@ -374,11 +373,11 @@ class DatabaseManager:
 
     def _get_write_executor(self) -> ThreadPoolExecutor:
         """
-        Pool ghi dùng chung cả run — thay cho pool dựng mới mỗi lần flush.
-        Cỡ pool = HẰNG SỐ, đúng bằng cỡ pool cũ:
-          - unlimited → mặc định của ThreadPoolExecutor: min(32, cpu_count + 4)
+        Write pool shared across the entire run, replacing a new pool per flush.
+        Pool size is CONSTANT and matches the previous pool size:
+          - unlimited => ThreadPoolExecutor default: min(32, cpu_count + 4)
           - limited   → _MW_MAX_WORKERS
-        nên số worker chạy song song KHÔNG đổi so với trước.
+        so the number of concurrent workers is unchanged.
         """
         pool = self._write_executor
         if pool is not None:
@@ -391,7 +390,7 @@ class DatabaseManager:
                 self._write_executor = ThreadPoolExecutor(
                     max_workers=max_workers, thread_name_prefix="tiledb_write"
                 )
-                logger.info(f"Pool ghi TileDB tái dùng: {max_workers} worker")
+                logger.info(f"Reusing TileDB write pool: {max_workers} workers")
             return self._write_executor
 
     def query_candles(
@@ -414,7 +413,7 @@ class DatabaseManager:
 
         try:
             if tiledb.object_type(array_path, ctx=self.ctx) != "array":
-                logger.warning(f"Array {array_path} không tồn tại, bỏ qua query")
+                logger.warning(f"Array {array_path} does not exist; skipping query")
                 return _EMPTY
 
             with tiledb.open(array_path, mode='r', ctx=self.ctx) as array:
@@ -428,9 +427,9 @@ class DatabaseManager:
             if n == 0:
                 return _EMPTY
 
-            # Pre-allocate (N, 6) — gán thẳng từng col, không copy thừa
+            # Pre-allocate (N, 6) and assign each column directly, without extra copies.
             out = np.empty((n, 6), dtype=np.float64)
-            out[:, 0] = timestamps          # int64 → float64: đồng nhất với pipeline
+            out[:, 0] = timestamps          # int64 -> float64: consistent with the pipeline.
             out[:, 1] = res['open']
             out[:, 2] = res['high']
             out[:, 3] = res['low']
@@ -438,37 +437,38 @@ class DatabaseManager:
             out[:, 5] = res['volume']
 
             logger.info(
-                f"Query {n} candles từ {array_path} "
+                f"Query {n} candles from {array_path} "
                 f"(tf={timeframe_minutes}, {start_ts}→{end_ts})"
             )
             return out
 
         except Exception as e:
-            logger.error(f"Lỗi query candles từ {array_path}: {str(e)}")
+            logger.error(f"Failed to query candles from {array_path}: {str(e)}")
             return _EMPTY
 
     def consolidate_array(self, array_path: str) -> None:
-        """Consolidate + Vacuum TileDB array để gộp fragments."""
+        """Consolidate and vacuum a TileDB array to merge fragments."""
         try:
             # tiledb.object_type thay os.path.exists
             if tiledb.object_type(array_path, ctx=self.ctx) != "array":
-                logger.warning(f"Array {array_path} không tồn tại, bỏ qua consolidate")
+                logger.warning(f"Array {array_path} does not exist; skipping consolidation")
                 return
 
-            logger.info(f"Bắt đầu consolidate {array_path}...")
+            logger.info(f"Starting consolidation of {array_path}...")
             start_time = time.perf_counter()
 
-            # Dùng self.ctx thay vì tạo Config mới.
-            # write_lock (flock EX): vacuum XOÁ fragment vật lý → chặn reader (get_data, process khác) trong
-            # lúc này (reader đang đọc thì CHỜ; reader mới bị chặn) → diệt race vacuum↔read liên-process.
+            # Reuse self.ctx instead of creating a new Config.
+            # write_lock (flock EX): vacuum DELETES physical fragments, so block readers (get_data or other
+            # processes) while it runs. Existing readers finish first; new readers wait, preventing the
+            # cross-process vacuum/read race.
             with write_lock(array_path):
                 tiledb.consolidate(array_path, config=self.ctx.config(), ctx=self.ctx)
                 tiledb.vacuum(array_path, ctx=self.ctx)
 
             logger.info(
-                f"Consolidate hoàn thành trong "
-                f"{time.perf_counter() - start_time:.2f}s cho {array_path}"
+                f"Consolidation completed in "
+                f"{time.perf_counter() - start_time:.2f}s for {array_path}"
             )
 
         except Exception as e:
-            logger.error(f"Lỗi consolidate {array_path}: {str(e)}")
+            logger.error(f"Consolidation failed for {array_path}: {str(e)}")

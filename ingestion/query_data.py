@@ -21,17 +21,17 @@ from ingestion.config_fetch_data import (
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
-# CẤU HÌNH — chỉnh ở đây
+# CONFIGURATION — edit here
 # ══════════════════════════════════════════════════════════════════════════════
-SYMBOL     = "BTCUSD"        # tên array
-TIMEFRAME  = "1d"            # khớp TIMEFRAMES / CUSTOM_TIMEFRAMES
-FROM       = "2025-01-01"    # 'YYYY-MM-DD' (UTC). None → bỏ qua phần xem nến
-TO         = None            # 'YYYY-MM-DD' (UTC). None → tới hết
-MAX_ROWS   = 20              # số dòng in ở mỗi đầu/cuối khi xem nến
+SYMBOL     = "BTCUSD"        # array name
+TIMEFRAME  = "1d"            # must match TIMEFRAMES / CUSTOM_TIMEFRAMES
+FROM       = "2025-01-01"    # 'YYYY-MM-DD' (UTC). None => skip candle display
+TO         = None            # 'YYYY-MM-DD' (UTC). None => through the end
+MAX_ROWS   = 20              # rows printed at each end when viewing candles
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _fmt_ts(ms: int) -> str:
-    """timestamp ms → chuỗi UTC người đọc."""
+    """Convert a millisecond timestamp to a readable UTC string."""
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -42,7 +42,7 @@ def _date_to_ms(date_str: str) -> int:
 
 
 def _resolve_array_path(symbol: str) -> str | None:
-    """Quét SYMBOLS_CONFIG tìm market/symbol_category chứa symbol → build path."""
+    """Search SYMBOLS_CONFIG for the market/symbol_category containing the symbol, then build its path."""
     for market, md in SYMBOLS_CONFIG["market"].items():
         for sc_name, sc in md["symbols_config"].items():
             if symbol in sc["symbols"]:
@@ -51,7 +51,7 @@ def _resolve_array_path(symbol: str) -> str | None:
 
 
 def _resolve_tf_minutes(timeframe: str) -> int | None:
-    """timeframe_minutes từ TIMEFRAMES, fallback CUSTOM_TIMEFRAMES."""
+    """Get timeframe_minutes from TIMEFRAMES, falling back to CUSTOM_TIMEFRAMES."""
     if timeframe in TIMEFRAMES:
         return TIMEFRAMES[timeframe].get("minutes", 0) or None
     custom = CUSTOM_TIMEFRAMES.get("custom_intervals", {})
@@ -63,7 +63,7 @@ def _resolve_tf_minutes(timeframe: str) -> int | None:
 
 
 def overview(array_path: str, tf_minutes: int) -> None:
-    """Thống kê toàn vẹn — query chỉ dimension timestamp (bỏ I/O attribute)."""
+    """Integrity statistics — query only the timestamp dimension (skip attribute I/O)."""
     print(f"\n{'='*70}\n== OVERVIEW {SYMBOL} tf{tf_minutes}m ==\n{'='*70}")
 
     with tiledb.open(array_path, "r") as A:
@@ -72,7 +72,7 @@ def overview(array_path: str, tf_minutes: int) -> None:
 
     total = ts.size
     if total == 0:
-        print("Không có nến nào cho timeframe này.")
+        print("No candles found for this timeframe.")
         return
 
     ts.sort()
@@ -82,33 +82,33 @@ def overview(array_path: str, tf_minutes: int) -> None:
     expected = (ts_max - ts_min) // step + 1
     missing = expected - total
 
-    print(f"tổng nến   : {total:,}")
+    print(f"total candles: {total:,}")
     print(f"min        : {ts_min}  ({_fmt_ts(ts_min)} UTC)")
     print(f"max        : {ts_max}  ({_fmt_ts(ts_max)} UTC)")
-    print(f"trùng lặp  : {dup}")
-    print(f"step        : {step} ms ({tf_minutes} phút)")
-    print(f"expected    : {expected:,} (nếu liền mạch)")
-    print(f"thiếu       : {missing:,}")
+    print(f"duplicates   : {dup}")
+    print(f"step        : {step} ms ({tf_minutes} minutes)")
+    print(f"expected    : {expected:,} (if contiguous)")
+    print(f"missing     : {missing:,}")
 
     diffs = np.diff(ts)
     gap_idx = np.flatnonzero(diffs != step)
-    print(f"số điểm gap : {gap_idx.size}")
+    print(f"gap points  : {gap_idx.size}")
     if gap_idx.size:
-        # Sắp xếp gap theo độ lớn giảm dần, in tối đa 10 cái
+        # Sort gaps by descending size and print at most 10.
         gap_sizes = diffs[gap_idx]
         order = np.argsort(gap_sizes)[::-1][:10]
-        print(f"  {'gap lớn nhất (tối đa 10)':<40} | nến thiếu")
+        print(f"  {'largest gaps (up to 10)':<40} | missing candles")
         for i in order:
             gi = gap_idx[i]
             g = int(gap_sizes[i])
             n_missing = g // step - 1
             print(f"  {_fmt_ts(int(ts[gi]))} → {_fmt_ts(int(ts[gi+1]))} | {n_missing:,}")
     else:
-        print("  Liền mạch tuyệt đối — không gap.")
+        print("  Fully contiguous — no gaps.")
 
 
 def view(array_path: str, tf_minutes: int) -> None:
-    """In nến OHLCV trong khoảng [FROM, TO]."""
+    """Print OHLCV candles in the [FROM, TO] range."""
     if FROM is None:
         return
 
@@ -117,7 +117,7 @@ def view(array_path: str, tf_minutes: int) -> None:
 
     attrs = ["open", "high", "low", "close", "volume"]
 
-    print(f"\n{'='*70}\n== CANDLES {SYMBOL} tf{tf_minutes}m  {FROM} → {TO or 'hết'} ==\n{'='*70}")
+    print(f"\n{'='*70}\n== CANDLES {SYMBOL} tf{tf_minutes}m  {FROM} → {TO or 'end'} ==\n{'='*70}")
 
     with tiledb.open(array_path, "r") as A:
         res = A.query(dims=["timestamp"], attrs=attrs)[tf_minutes, start_ms:end_ms]
@@ -125,7 +125,7 @@ def view(array_path: str, tf_minutes: int) -> None:
     ts = np.asarray(res["timestamp"], dtype=np.int64)
     n = ts.size
     if n == 0:
-        print("Không có nến trong khoảng này.")
+        print("No candles in this range.")
         return
 
     order = np.argsort(ts)
@@ -133,7 +133,7 @@ def view(array_path: str, tf_minutes: int) -> None:
     cols = {a: np.asarray(res[a])[order] for a in attrs}
 
     header = f"{'timestamp (UTC)':<21} " + " ".join(f"{a:>12}" for a in attrs)
-    print(f"tổng nến trong khoảng: {n:,}\n")
+    print(f"candles in range: {n:,}\n")
     print(header)
     print("-" * len(header))
 
@@ -146,23 +146,23 @@ def view(array_path: str, tf_minutes: int) -> None:
         _print_rows(range(n))
     else:
         _print_rows(range(MAX_ROWS))
-        print(f"   ... ({n - MAX_ROWS*2:,} dòng giữa bị ẩn) ...")
+        print(f"   ... ({n - MAX_ROWS*2:,} middle rows hidden) ...")
         _print_rows(range(n - MAX_ROWS, n))
 
 
 def main() -> None:
     array_path = _resolve_array_path(SYMBOL)
     if array_path is None:
-        print(f"Không tìm thấy symbol '{SYMBOL}' trong SYMBOLS_CONFIG.")
+        print(f"Symbol '{SYMBOL}' not found in SYMBOLS_CONFIG.")
         return
 
     tf_minutes = _resolve_tf_minutes(TIMEFRAME)
     if tf_minutes is None:
-        print(f"Không tìm thấy timeframe '{TIMEFRAME}' trong TIMEFRAMES/CUSTOM_TIMEFRAMES.")
+        print(f"Timeframe '{TIMEFRAME}' not found in TIMEFRAMES/CUSTOM_TIMEFRAMES.")
         return
 
     if tiledb.object_type(array_path) != "array":
-        print(f"Array chưa tồn tại: {array_path}")
+        print(f"Array does not exist: {array_path}")
         return
 
     print(f"Array: {array_path}")

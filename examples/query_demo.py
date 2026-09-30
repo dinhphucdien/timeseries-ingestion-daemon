@@ -51,7 +51,7 @@ def main():
                           f"+ {ts.nbytes / 1024:,.2f} KB timestamp")
                     for col in tf_data['columns']:
                         view = tf_data[col]
-                        # base is not None ⇒ view vào chính `block`, không phải bản copy
+                        # base is not None => view into `block` itself, not a copy
                         print(f"    {col:<8} {view.nbytes / 1024:>10,.2f} KB  "
                               f"zero-copy view={view.base is not None}")
 

@@ -44,18 +44,18 @@ def _lock_file(array_path: str) -> str:
 
 @contextmanager
 def read_lock(array_path: str):
-    """flock SHARED quanh đọc 1 array — nhiều reader song song OK; CHỜ nếu writer đang EXCLUSIVE (vacuum)."""
+    """Hold flock SHARED while reading one array; readers may run concurrently, but wait for an EXCLUSIVE writer (vacuum)."""
     f = open(_lock_file(array_path), "a")
     try:
         fcntl.flock(f.fileno(), fcntl.LOCK_SH)
         yield
     finally:
-        f.close()   # đóng fd ⇒ OS tự nhả flock (kể cả khi exception)
+        f.close()   # Closing the fd releases flock, even if an exception occurred.
 
 
 @contextmanager
 def write_lock(array_path: str):
-    """flock EXCLUSIVE quanh consolidate+vacuum — CHỜ reader đang đọc xong + chặn reader mới tới khi xong."""
+    """Hold flock EXCLUSIVE around consolidate+vacuum; wait for readers and block new readers until finished."""
     f = open(_lock_file(array_path), "a")
     try:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)

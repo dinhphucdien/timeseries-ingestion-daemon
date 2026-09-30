@@ -12,14 +12,14 @@ from ingestion.config_fetch_data import (
     SYMBOLS_CONFIG,
     build_array_path,
 )
-from ingestion.rwlock import read_lock   # flock SH: chờ nếu writer đang consolidate+vacuum array này
+from ingestion.rwlock import read_lock   # flock SH: wait if the writer is consolidating and vacuuming this array
 from get_data.config.config_query import QUERY_CONFIG
 
-# Số lần thử lại đọc 1 symbol khi gặp lỗi transient (race vacuum↔read tàn dư / FS hiccup).
-# vacuum KHÔNG mất data → reopen thấy fragment hợp nhất đủ data. Hết retry mới warn-drop (không phá luồng).
+# Number of read attempts per symbol after a transient error (residual vacuum/read race or filesystem hiccup).
+# vacuum does not lose data, so reopening sees the merged fragments. Warn and drop only after retries are exhausted.
 _READ_ATTEMPTS = 3
 
-# Thứ tự cột của khối nguyên trả về — mọi shape đều derive từ len(BASE_COLS).
+# Column order of the returned block — derive every shape from len(BASE_COLS).
 BASE_COLS = ("open", "high", "low", "close", "volume")
 
 
@@ -38,8 +38,8 @@ class GetDataFromDatabase:
 
     def _get_active_symbols(self):
         """
-        Filter active symbols với hierarchical check.
-        Chỉ return symbols khi TẤT CẢ tầng bố active=true.
+        Filter active symbols with a hierarchical check.
+        Return symbols only when every parent level has active=true.
 
         Returns:
             list of tuples: [(market_category, symbol_category, symbol), ...]
@@ -63,7 +63,7 @@ class GetDataFromDatabase:
     def _get_active_timeframes(self):
         """
         Filter active standard timeframes.
-        Chỉ return timeframes có active=true AND active_featured=true.
+        Return only timeframes with active=true AND active_featured=true.
 
         Returns:
             list of tuples: [(tf_name, tf_minutes), ...]
@@ -80,7 +80,7 @@ class GetDataFromDatabase:
     def _get_active_custom_timeframes(self):
         """
         Filter active custom timeframes.
-        Chỉ return khi enable=true VÀ interval có active=true AND active_featured=true.
+        Return only when enable=true AND the interval has active=true AND active_featured=true.
 
         Returns:
             list of tuples: [(custom_tf_name, tf_minutes), ...]
@@ -100,14 +100,14 @@ class GetDataFromDatabase:
 
     def _array_exists(self, array_path):
         """
-        Check TileDB array tồn tại.
-        Cache results để tránh check lặp lại (giờ chỉ gọi 1 lần/symbol).
+        Check whether the TileDB array exists.
+        Cache results to avoid repeated checks (now called only once per symbol).
 
         Args:
             array_path: Full path to TileDB array
 
         Returns:
-            bool: True nếu array tồn tại
+            bool: True if the array exists
         """
         if array_path in self._array_exists_cache:
             return self._array_exists_cache[array_path]
@@ -157,36 +157,36 @@ class GetDataFromDatabase:
             (float64[N, len(BASE_COLS)], Fortran-order), ``columns`` (BASE_COLS) and one
             zero-copy column view per name in BASE_COLS.
         """
-        ts = data['timestamp']                                   # int64, view từ TileDB
+        ts = data['timestamp']                                   # int64, view from TileDB
         n = ts.shape[0]
-        # Shape derive từ BASE_COLS — thêm/bớt cột chỉ cần sửa BASE_COLS, không sót chỗ nào.
+        # Derive the shape from BASE_COLS so adding or removing columns requires only one edit.
         block = np.empty((n, len(BASE_COLS)), dtype=np.float64, order='F')
         for j, col in enumerate(BASE_COLS):
-            block[:, j] = data[col]                              # float64 → float64, không ép kiểu
+            block[:, j] = data[col]                              # float64 → float64, no cast
 
         result = {'timestamp': ts, 'block': block, 'columns': BASE_COLS}
         for j, col in enumerate(BASE_COLS):
-            result[col] = block[:, j]                            # view cột (contiguous vì F-order)
+            result[col] = block[:, j]                            # column view (contiguous in F-order)
         return result
 
     def _query_symbol(self, market_category, symbol_category, symbol,
                       array_path, tfs, start_timestamp):
         """
-        Đọc TẤT CẢ timeframe của 1 symbol — MỞ ARRAY ĐÚNG 1 LẦN, slice từng TF trên cùng handle.
+        Read ALL timeframes for one symbol — OPEN THE ARRAY EXACTLY ONCE, then slice each TF from the same handle.
 
-        - TileDB schema cell_order='row-major' ⇒ kết quả ĐÃ tăng dần theo timestamp → KHÔNG sort.
-        - TF rỗng (không có nến trong dải) → bỏ qua, KHÔNG coi là lỗi.
-        - Mỗi TF bọc try/except: lỗi đọc → gom vào `errors`, tiếp tục TF khác (không nuốt im lặng).
+        - TileDB schema cell_order='row-major' => results are already sorted by timestamp; do not sort.
+        - Empty TF (no candles in range) => skip; this is not an error.
+        - Each TF has its own try/except: collect read errors and continue to the next TF (never swallow silently).
 
         Args:
-            market_category, symbol_category, symbol: định danh symbol
-            array_path: full path tới TileDB array của symbol
+            market_category, symbol_category, symbol: symbol identifiers
+            array_path: full path to the symbol's TileDB array
             tfs: list[(tf_name, tf_minutes)]
-            start_timestamp: int (ms) hoặc None (query toàn bộ)
+            start_timestamp: int (ms) or None (query all data)
 
         Returns:
             tuple (symbol_result, errors):
-              symbol_result: {tf_name: blockdict}  (blockdict do _assemble_block trả)
+              symbol_result: {tf_name: blockdict}  (blockdict returned by _assemble_block)
               errors:        list[(symbol_id, tf_name, error_str)]
         """
         sym_id = f"{market_category}/{symbol_category}/{symbol}"
@@ -194,10 +194,10 @@ class GetDataFromDatabase:
         if not self._array_exists(array_path):
             return {}, [(sym_id, tf_name, "array not found") for tf_name, _ in tfs]
 
-        # read_lock (flock SH) giữ SUỐT 1 lần đọc trọn symbol → writer (continuous_fetch) đang vacuum array
-        # này thì CHỜ; ta không đọc giữa lúc fragment bị xoá → diệt race vacuum↔read liên-process.
-        # Retry dự phòng: nếu open/đọc vẫn ném lỗi (race tàn dư / FS hiccup) → reopen (vacuum KHÔNG mất data
-        # ⇒ fragment list mới có đủ). Per-TF lỗi lẻ vẫn warn-only inner, KHÔNG retry cả symbol vì 1 TF hỏng thật.
+        # Hold read_lock (flock SH) for the full symbol read. If continuous_fetch is vacuuming this array,
+        # wait rather than reading while fragments are being deleted; this prevents the cross-process race.
+        # Retry if open/read still fails (residual race or filesystem hiccup); reopening sees all data because
+        # vacuum does not lose data. Individual TF errors remain warn-only; do not retry a whole symbol for one bad TF.
         last_exc = None
         for attempt in range(_READ_ATTEMPTS):
             symbol_result = {}
@@ -213,19 +213,19 @@ class GetDataFromDatabase:
                                     data = array[tf_minutes, :]
 
                                 if data['timestamp'].shape[0] == 0:
-                                    continue  # TF rỗng cho symbol này — không phải lỗi
+                                    continue  # Empty TF for this symbol; not an error
 
                                 symbol_result[tf_name] = self._assemble_block(data)
                             except Exception as e:
                                 tf_errors.append((sym_id, tf_name, str(e)))
-                return symbol_result, tf_errors   # open OK → trả về (per-TF lỗi lẻ đã gom warn-only)
+                return symbol_result, tf_errors   # Open succeeded; return results and collected per-TF warnings
             except Exception as e:
                 last_exc = e
                 if attempt < _READ_ATTEMPTS - 1:
-                    time.sleep(0.2 * (attempt + 1))   # backoff nhẹ, để qua khe vacuum rồi reopen
+                    time.sleep(0.2 * (attempt + 1))   # brief backoff to let vacuum finish before reopening
 
-        # hết retry → mở array thất bại thật → toàn bộ TF của symbol rớt (warn-only, KHÔNG phá luồng)
-        return {}, [(sym_id, tf_name, f"open failed sau {_READ_ATTEMPTS} lần: {last_exc}") for tf_name, _ in tfs]
+        # Retries exhausted: opening the array truly failed, so drop all TFs for this symbol (warn-only).
+        return {}, [(sym_id, tf_name, f"open failed after {_READ_ATTEMPTS} attempts: {last_exc}") for tf_name, _ in tfs]
 
     def query_data_for_training(self):
         """Read every active symbol × timeframe out of TileDB, in parallel.
@@ -247,7 +247,7 @@ class GetDataFromDatabase:
         """
         self.logger.info("Starting query data for training (multi-threaded, per-symbol)...")
 
-        # Read query config từ YAML - CHỈ 1 FLAG "unlimited"
+        # Read query config from YAML; there is only one "unlimited" flag.
         start_timestamp = None
         unlimited = QUERY_CONFIG['query_mode']['unlimited']
 
@@ -266,7 +266,7 @@ class GetDataFromDatabase:
             )
         else:
             # unlimited = true → query all
-            self.logger.info("Query mode: unlimited (query toàn bộ data)")
+            self.logger.info("Query mode: unlimited (all data)")
 
         active_symbols = self._get_active_symbols()
         self.logger.info(f"Found {len(active_symbols)} active symbols")
@@ -313,14 +313,14 @@ class GetDataFromDatabase:
                 try:
                     symbol_result, errors = future.result()
                 except Exception as e:
-                    # _query_symbol đã tự bọc lỗi đọc; tới đây nghĩa là task crash ngoài dự kiến
+                    # _query_symbol handles read errors; reaching this point means the task crashed unexpectedly.
                     all_errors.append((f"{market_category}/{symbol_category}/{symbol}", "*", f"task crashed: {e}"))
                     continue
 
                 all_errors.extend(errors)
 
                 if symbol_result:
-                    # gộp ở MAIN THREAD → không mutate dict chung trong worker (khỏi race)
+                    # Merge on the MAIN THREAD so workers do not mutate the shared dict (avoids a race).
                     result.setdefault(market_category, {}).setdefault(symbol_category, {})[symbol] = symbol_result
                     for tf_name, d in symbol_result.items():
                         self.logger.info(
@@ -328,10 +328,10 @@ class GetDataFromDatabase:
                             f"{len(d['timestamp'])} candles"
                         )
 
-        # Gom lỗi → CẢNH BÁO tổng kết cuối run (không nuốt im lặng, KHÔNG raise / KHÔNG phá vỡ luồng)
+        # Summarize errors in one final warning (never swallow silently, raise, or interrupt the run).
         if all_errors:
             summary = "\n".join(f"  - {sid} @ {tf}: {err}" for sid, tf, err in all_errors)
-            self.logger.warning(f"Query gặp {len(all_errors)} lỗi đọc (vẫn tiếp tục, trả phần đọc được):\n{summary}")
+            self.logger.warning(f"Query encountered {len(all_errors)} read errors (continuing with available data):\n{summary}")
 
         self.logger.info("Query completed.")
         return result

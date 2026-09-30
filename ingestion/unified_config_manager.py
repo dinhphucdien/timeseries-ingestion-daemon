@@ -3,17 +3,17 @@
 """
 Pipeline Config Manager
 =======================
-GUI quản lý toàn bộ config JSON của pipeline (PySide6 / Qt — lõi C++),
-kèm nút chạy/dừng daemon fetch và xem log realtime.
+GUI for managing all pipeline JSON config (PySide6 / Qt — C++ core),
+with controls to start/stop the fetch daemon and view real-time logs.
 
-Triết lý:
-- Performance cao: Model/View của Qt cập nhật TỪNG cell, KHÔNG rebuild cả tree
-  mỗi thao tác; search dùng QSortFilterProxyModel (filter realtime, không dựng lại
-  model). Đọc JSON bằng orjson (lõi Rust). Ghi ATOMIC (file tạm + os.replace).
-- Giữ NGUYÊN 100% logic nghiệp vụ & cấu trúc JSON của bản cũ — round-trip
-  load→save không đổi/mất dữ liệu. Ghi giữ indent=4, ensure_ascii=False.
+Design principles:
+- High performance: Qt Model/View updates individual cells and does NOT rebuild the whole tree
+    for each operation; search uses QSortFilterProxyModel (real-time filtering without rebuilding
+    the model). JSON is read with orjson (Rust core) and written ATOMICALLY (temporary file + os.replace).
+- Preserve 100% of the existing business logic and JSON structure — load→save round-trips do not
+    change or lose data. Preserve indent=4 and ensure_ascii=False.
 
-Quản lý 5 file (đều ở cùng thư mục config/):
+Manages five files (all in the same config/ directory):
   exchange_configs.json · historical_data_config.json · symbols_config.json
   all_timeframes.json · continuous_fetch_mode.json
 """
@@ -42,8 +42,8 @@ from PySide6.QtWidgets import (
     QStatusBar, QStyleFactory, QStyledItemDelegate,
 )
 
-# ============================ Hằng số ============================
-ROLE_META = Qt.UserRole + 1          # gắn metadata (node dict / path) vào item
+# ============================ Constants ============================
+ROLE_META = Qt.UserRole + 1          # Attach metadata (node dict / path) to the item.
 TF_KEY_RE = re.compile(r'^\d+[mhdwM]$')
 
 CONFIG_FILES = {
@@ -60,9 +60,9 @@ GREEN_FG = QColor('#7ee2a8')
 RED_FG = QColor('#f1a7b0')
 
 
-# ====================== Helper logic (port nguyên) ======================
+# ====================== Helper logic (ported unchanged) ======================
 def parse_timeframe_key(key: str):
-    """Parse key '1h'/'30m'/'1d'/'1w'/'1M' → tổng số phút. None nếu sai."""
+    """Parse a key such as '1h'/'30m'/'1d'/'1w'/'1M' into total minutes. Return None if invalid."""
     m = re.match(r'^(\d+)([mhdwM])', key)
     if not m:
         return None
@@ -75,27 +75,27 @@ def parse_timeframe_key(key: str):
         return value * 24 * 60
     if unit == 'w':
         return value * 7 * 24 * 60
-    if unit == 'M':                       # tháng = 31 ngày (giữ như bản cũ)
+    if unit == 'M':                       # A month = 31 days (preserve previous behavior).
         return value * 31 * 24 * 60
     return None
 
 
 def minutes_to_other_units(minutes: int):
-    """Chuyển minutes → seconds/hours (giữ logic bản cũ)."""
+    """Convert minutes to seconds/hours (preserve previous behavior)."""
     seconds = minutes * 60
     hours = minutes // 60 if minutes >= 60 else None
     return {'seconds': seconds, 'hours': hours}
 
 
-# ====================== Tầng IO: đọc orjson / ghi atomic ======================
+# ====================== I/O layer: read with orjson / write atomically ======================
 def load_json(path: Path):
     with open(path, 'rb') as f:
         return orjson.loads(f.read())
 
 
 def save_json_atomic(path: Path, data) -> None:
-    """Ghi an toàn: serialize → file tạm cùng thư mục → os.replace (atomic POSIX).
-    Giữ indent=4, ensure_ascii=False để khớp format file gốc (git diff sạch)."""
+    """Write safely: serialize -> temporary file in the same directory -> os.replace (atomic on POSIX).
+    Preserve indent=4 and ensure_ascii=False to match the original file format (clean git diff)."""
     text = json.dumps(data, indent=4, ensure_ascii=False)
     path = Path(path)
     fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
@@ -113,16 +113,16 @@ def save_json_atomic(path: Path, data) -> None:
         raise
 
 
-# ====================== Dialog: Thêm/Sửa Timeframe ======================
+# ====================== Dialog: Add/Edit Timeframe ======================
 class TimeframeDialog(QDialog):
-    """Dialog thêm/sửa timeframe chuẩn (port logic timeframe_dialog cũ)."""
+    """Dialog for adding/editing a standard timeframe (ported from the previous timeframe_dialog)."""
 
     def __init__(self, parent, timeframes_data, edit_key=None):
         super().__init__(parent)
         self.timeframes_data = timeframes_data
         self.edit_key = edit_key
         self.result_payload = None
-        self.setWindowTitle("Thêm Timeframe" if not edit_key else f"Sửa Timeframe: {edit_key}")
+        self.setWindowTitle("Add Timeframe" if not edit_key else f"Edit Timeframe: {edit_key}")
         self.setMinimumWidth(380)
 
         form = QFormLayout(self)
@@ -138,11 +138,11 @@ class TimeframeDialog(QDialog):
             self.featured_cb.setChecked(existing.get('active_featured', False))
             self.prediction_cb.setChecked(existing.get('active_prediction', False))
 
-        form.addRow("Key (vd: 1h, 30m, 1d, 1w, 1M):", self.key_edit)
+        form.addRow("Key (e.g. 1h, 30m, 1d, 1w, 1M):", self.key_edit)
         form.addRow(self.active_cb)
         form.addRow(self.featured_cb)
         form.addRow(self.prediction_cb)
-        info = QLabel("Các giá trị minutes/seconds/hours sẽ được tự động tính toán.")
+        info = QLabel("The minutes/seconds/hours values will be calculated automatically.")
         info.setStyleSheet("color:#5aa9e6;")
         form.addRow(info)
 
@@ -154,18 +154,18 @@ class TimeframeDialog(QDialog):
     def _on_accept(self):
         key = self.key_edit.text().strip()
         if not key:
-            QMessageBox.critical(self, "Lỗi", "Vui lòng nhập key")
+            QMessageBox.critical(self, "Error", "Please enter a key")
             return
         if not TF_KEY_RE.match(key):
-            QMessageBox.critical(self, "Lỗi", "Key phải có định dạng như: 1m, 1h, 1d, 1w, 1M")
+            QMessageBox.critical(self, "Error", "Key must use a format such as: 1m, 1h, 1d, 1w, 1M")
             return
         tfs = self.timeframes_data.setdefault('timeframes', {})
         if key in tfs and key != self.edit_key:
-            QMessageBox.critical(self, "Lỗi", f"Key '{key}' đã tồn tại")
+            QMessageBox.critical(self, "Error", f"Key '{key}' already exists")
             return
         minutes = parse_timeframe_key(key)
         if minutes is None:
-            QMessageBox.critical(self, "Lỗi", "Key không hợp lệ")
+            QMessageBox.critical(self, "Error", "Invalid key")
             return
         units = minutes_to_other_units(minutes)
         data = {
@@ -181,16 +181,16 @@ class TimeframeDialog(QDialog):
         self.accept()
 
 
-# ====================== Dialog: Thêm/Sửa Custom Timeframe ======================
+# ====================== Dialog: Add/Edit Custom Timeframe ======================
 class CustomTimeframeDialog(QDialog):
-    """Dialog thêm/sửa custom timeframe (port logic custom_timeframe_dialog cũ)."""
+    """Dialog for adding/editing a custom timeframe (ported from the previous custom_timeframe_dialog)."""
 
     def __init__(self, parent, timeframes_data, edit_key=None):
         super().__init__(parent)
         self.timeframes_data = timeframes_data
         self.edit_key = edit_key
         self.result_payload = None
-        self.setWindowTitle("Thêm Custom Timeframe" if not edit_key else f"Sửa Custom Timeframe: {edit_key}")
+        self.setWindowTitle("Add Custom Timeframe" if not edit_key else f"Edit Custom Timeframe: {edit_key}")
         self.setMinimumWidth(440)
 
         form = QFormLayout(self)
@@ -211,13 +211,13 @@ class CustomTimeframeDialog(QDialog):
             self.prediction_cb.setChecked(existing.get('active_prediction', False))
             self.source_combo.setCurrentText(existing.get('source', ''))
 
-        form.addRow("Key (vd: 45m, 90m, 3h):", self.key_edit)
+        form.addRow("Key (e.g. 45m, 90m, 3h):", self.key_edit)
         form.addRow(self.active_cb)
         form.addRow(self.featured_cb)
         form.addRow(self.prediction_cb)
         form.addRow("Source:", self.source_combo)
-        info = QLabel("Lưu ý: Custom timeframe phải chia hết cho source timeframe.\n"
-                      "VD: 45m dùng source 15m, 90m dùng source 30m.")
+        info = QLabel("Note: The custom timeframe must be evenly divisible by the source timeframe.\n"
+                  "Example: 45m uses source 15m; 90m uses source 30m.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#5aa9e6;")
         form.addRow(info)
@@ -231,31 +231,31 @@ class CustomTimeframeDialog(QDialog):
         key = self.key_edit.text().strip()
         source = self.source_combo.currentText().strip()
         if not key:
-            QMessageBox.critical(self, "Lỗi", "Vui lòng nhập key")
+            QMessageBox.critical(self, "Error", "Please enter a key")
             return
         if not source:
-            QMessageBox.critical(self, "Lỗi", "Vui lòng chọn source")
+            QMessageBox.critical(self, "Error", "Please select a source")
             return
         if not TF_KEY_RE.match(key):
-            QMessageBox.critical(self, "Lỗi", "Key phải có định dạng như: 45m, 90m, 3h")
+            QMessageBox.critical(self, "Error", "Key must use a format such as: 45m, 90m, 3h")
             return
         ct = self.timeframes_data.setdefault('custom_timeframes', {'enable': False, 'custom_intervals': {}})
         intervals = ct.setdefault('custom_intervals', {})
         if key in intervals and key != self.edit_key:
-            QMessageBox.critical(self, "Lỗi", f"Key '{key}' đã tồn tại")
+            QMessageBox.critical(self, "Error", f"Key '{key}' already exists")
             return
         custom_minutes = parse_timeframe_key(key)
         if custom_minutes is None:
-            QMessageBox.critical(self, "Lỗi", "Key không hợp lệ")
+            QMessageBox.critical(self, "Error", "Invalid key")
             return
         tfs = self.timeframes_data.get('timeframes', {}) or {}
         if source not in tfs:
-            QMessageBox.critical(self, "Lỗi", "Source không hợp lệ")
+            QMessageBox.critical(self, "Error", "Invalid source")
             return
         source_minutes = tfs[source]['minutes']
         if custom_minutes % source_minutes != 0:
-            QMessageBox.critical(self, "Lỗi",
-                                 f"Custom timeframe {key} ({custom_minutes}m) không chia hết cho "
+            QMessageBox.critical(self, "Error",
+                                 f"Custom timeframe {key} ({custom_minutes}m) is not divisible by "
                                  f"source {source} ({source_minutes}m)")
             return
         data = {
@@ -271,7 +271,7 @@ class CustomTimeframeDialog(QDialog):
         self.accept()
 
 
-# ====================== Cửa sổ chính ======================
+# ====================== Main Window ======================
 class UnifiedConfigManager(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -281,17 +281,17 @@ class UnifiedConfigManager(QMainWindow):
         self.settings = QSettings("timeseries-ingestion-daemon", "ConfigManager")
         self.dark = self.settings.value("dark", True, type=bool)
 
-        self._guard = False              # chặn signal write-back khi build model
+        self._guard = False              # Block signal write-back while building the model.
 
-        # Controller tiến trình continuous_fetch.py (xem _start_fetch). GUI chỉ điều
-        # khiển — mọi semaphore/async/hardening nằm trong api_fetch (chạy ở process con).
+        # Controller for continuous_fetch.py (see _start_fetch). The GUI only controls it;
+        # all semaphore/async/hardening logic lives in api_fetch (running in the child process).
         self.proc = None
         self._paused = False
         self._outbuf = b""
 
         self.base_path = self.find_config_path()
 
-        # Dữ liệu (giữ tên field như bản cũ cho dễ đối chiếu)
+        # Data (preserve field names from the previous version for easier comparison).
         self.exchange_data = {}
         self.historical_data = {}
         self.symbols_data = {}
@@ -302,17 +302,17 @@ class UnifiedConfigManager(QMainWindow):
         self.apply_theme(self.dark)
         self.load_all_configs()
 
-    # ---------- Tìm thư mục config (port logic find_config_path) ----------
+    # ---------- Find config directory (port of find_config_path logic) ----------
     def find_config_path(self) -> Path:
         current_dir = Path(__file__).parent
         need = {'exchange_configs.json', 'historical_data_config.json', 'symbols_config.json'}
         for root, _dirs, files in os.walk(current_dir):
             if need.issubset(set(files)):
                 return Path(root)
-        folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục chứa file config")
+        folder = QFileDialog.getExistingDirectory(self, "Select the directory containing config files")
         return Path(folder) if folder else Path.cwd()
 
-    # =================== UI khung ===================
+    # =================== Main UI layout ===================
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -329,15 +329,15 @@ class UnifiedConfigManager(QMainWindow):
         self.tabs.addTab(self._build_custom_tab(), "Custom Timeframes")
         self.tabs.addTab(self._build_continuous_tab(), "Continuous Fetch")
 
-        # Thanh nút dưới
+        # Bottom button bar.
         bottom = QHBoxLayout()
         self.theme_btn = QPushButton("Dark / Light")
         self.theme_btn.clicked.connect(self.toggle_theme)
         bottom.addWidget(self.theme_btn)
         bottom.addStretch(1)
-        reload_btn = QPushButton("Tải lại")
+        reload_btn = QPushButton("Reload")
         reload_btn.clicked.connect(self.load_all_configs)
-        save_btn = QPushButton("Lưu tất cả")
+        save_btn = QPushButton("Save All")
         save_btn.setObjectName("primary")
         save_btn.clicked.connect(self.save_all)
         bottom.addWidget(reload_btn)
@@ -345,7 +345,7 @@ class UnifiedConfigManager(QMainWindow):
         root.addLayout(bottom)
 
         self.setStatusBar(QStatusBar())
-        self.status("Khởi tạo...")
+        self.status("Initializing...")
 
     def status(self, msg: str):
         self.statusBar().showMessage(msg)
@@ -371,10 +371,10 @@ class UnifiedConfigManager(QMainWindow):
 
         splitter.addWidget(self.exchange_view)
 
-        # Panel chi tiết (read-only — không full editor theo yêu cầu)
+        # Details panel (read-only; no full editor, as requested).
         detail = QWidget()
         dl = QVBoxLayout(detail)
-        dl.addWidget(QLabel("Chi tiết (chỉ xem):"))
+        dl.addWidget(QLabel("Details (read-only):"))
         self.exchange_detail = QPlainTextEdit()
         self.exchange_detail.setReadOnly(True)
         dl.addWidget(self.exchange_detail, 1)
@@ -406,7 +406,7 @@ class UnifiedConfigManager(QMainWindow):
         self._guard = True
         self._paint_bool_item(item, checked)
         self._guard = False
-        self.status(f"Đã {'bật' if checked else 'tắt'} exchange {name}")
+        self.status(f"Exchange {name} {'enabled' if checked else 'disabled'}")
 
     def refresh_exchange(self):
         self._guard = True
@@ -439,7 +439,7 @@ class UnifiedConfigManager(QMainWindow):
         return w
 
     def refresh_historical(self):
-        # Dựng lại form (chỉ khi load/reload — KHÔNG phải mỗi thao tác)
+        # Rebuild the form only on load/reload, NOT on every operation.
         while self.hist_form.rowCount():
             self.hist_form.removeRow(0)
         self._build_hist_widgets(self.historical_data, "")
@@ -483,9 +483,9 @@ class UnifiedConfigManager(QMainWindow):
     def _set_hist(self, path, new_value):
         try:
             self._set_nested_value(self.historical_data, path.split('.'), new_value)
-            self.status(f"Đã cập nhật: {path} = {new_value}")
+            self.status(f"Updated: {path} = {new_value}")
         except Exception as e:
-            self.status(f"Lỗi cập nhật {path}: {e}")
+            self.status(f"Failed to update {path}: {e}")
 
     @staticmethod
     def _set_nested_value(data, path, value):
@@ -502,35 +502,35 @@ class UnifiedConfigManager(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
 
-        # Hàng nút thêm
+        # Add-button row.
         add_row = QHBoxLayout()
-        for text, fn in [("Thêm Market", self.add_market),
-                         ("Thêm Symbols Config", self.add_symbols_config),
-                         ("Thêm Symbols", self.add_symbols),
-                         ("Thêm Variant", self.add_variant)]:
+        for text, fn in [("Add Market", self.add_market),
+                 ("Add Symbols Config", self.add_symbols_config),
+                 ("Add Symbols", self.add_symbols),
+                 ("Add Variant", self.add_variant)]:
             b = QPushButton(text)
             b.clicked.connect(fn)
             add_row.addWidget(b)
         add_row.addStretch(1)
         lay.addLayout(add_row)
 
-        # Hàng sửa/xóa + tìm kiếm
+        # Edit/delete and search row.
         edit_row = QHBoxLayout()
-        edit_btn = QPushButton("Sửa")
+        edit_btn = QPushButton("Edit")
         edit_btn.clicked.connect(self.edit_symbol_item)
-        del_btn = QPushButton("Xóa")
+        del_btn = QPushButton("Delete")
         del_btn.clicked.connect(self.delete_symbol_item)
         edit_row.addWidget(edit_btn)
         edit_row.addWidget(del_btn)
         edit_row.addStretch(1)
-        edit_row.addWidget(QLabel("Tìm kiếm:"))
+        edit_row.addWidget(QLabel("Search:"))
         self.symbol_search = QLineEdit()
         self.symbol_search.setFixedWidth(240)
         self.symbol_search.textChanged.connect(self._on_symbol_filter)
         edit_row.addWidget(self.symbol_search)
         lay.addLayout(edit_row)
 
-        # Tree + proxy (search filter, KHÔNG rebuild model)
+        # Tree + proxy (search filter; do NOT rebuild the model).
         self.symbols_model = QStandardItemModel()
         self.symbols_model.setHorizontalHeaderLabels(["Symbol / Variant", "Active"])
         self.symbols_proxy = QSortFilterProxyModel()
@@ -576,16 +576,16 @@ class UnifiedConfigManager(QMainWindow):
         self._guard = False
 
     def _make_symbol_row(self, name, node, level, keys):
-        # LƯU Ý: Qt copy Python dict khi setData → KHÔNG lưu ref node/parent.
-        # Chỉ lưu đường dẫn keys (list string), điều hướng data SỐNG khi cần.
+        # NOTE: Qt copies Python dicts in setData; do NOT store node/parent references.
+        # Store only the key path (list of strings) and navigate the LIVE data when needed.
         meta = {'keys': list(keys), 'level': level}
-        # market mặc định active=True nếu thiếu (giữ logic cũ), còn lại default False
+        # Market defaults to active=True when missing (preserve previous behavior); all others default to False.
         default_active = True if level == 1 else False
         checked = bool(node.get('active', default_active))
         name_item = QStandardItem(name)
         name_item.setEditable(False)
         name_item.setData(meta, ROLE_META)
-        self._paint_symbol_name(name_item, checked)      # tô NGUYÊN dòng: xanh=true / đỏ=false
+        self._paint_symbol_name(name_item, checked)      # Color the ENTIRE row: green=true / red=false.
         active_item = QStandardItem()
         active_item.setCheckable(True)
         active_item.setEditable(False)
@@ -595,12 +595,12 @@ class UnifiedConfigManager(QMainWindow):
         return [name_item, active_item]
 
     def _paint_symbol_name(self, name_item, checked):
-        # tô nền xanh/đỏ cho cột TÊN (giữ nguyên text = tên symbol)
+        # Color the name column background green/red (keep the text equal to the symbol name).
         name_item.setBackground(GREEN if checked else RED)
         name_item.setForeground(GREEN_FG if checked else RED_FG)
 
     def _resolve_symbol(self, keys):
-        """Điều hướng TRỰC TIẾP trên data sống → (node, parent_container, key)."""
+        """Navigate DIRECTLY through the live data -> (node, parent_container, key)."""
         market = self.symbols_data['market']
         parent = market
         node = market[keys[0]]
@@ -625,9 +625,9 @@ class UnifiedConfigManager(QMainWindow):
         self._paint_bool_item(item, checked)
         name_item = self.symbols_model.itemFromIndex(item.index().siblingAtColumn(0))
         if name_item is not None:
-            self._paint_symbol_name(name_item, checked)  # đồng bộ màu cột tên cùng dòng
+            self._paint_symbol_name(name_item, checked)  # Keep the name-column color in sync for this row.
         self._guard = False
-        self.status(f"Đã {'bật' if checked else 'tắt'} {key}")
+        self.status(f"{key} {'enabled' if checked else 'disabled'}")
 
     def _selected_symbol_meta(self):
         idx = self.symbols_view.currentIndex()
@@ -638,111 +638,111 @@ class UnifiedConfigManager(QMainWindow):
         return item.data(ROLE_META) if item else None
 
     def add_market(self):
-        name, ok = QInputDialog.getText(self, "Thêm Market", "Nhập tên market:")
+        name, ok = QInputDialog.getText(self, "Add Market", "Enter a market name:")
         if not ok or not name:
             return
         name = name.title()
         market = self.symbols_data.setdefault('market', {})
         if name in market:
-            QMessageBox.warning(self, "Cảnh báo", f"Market '{name}' đã tồn tại!")
+            QMessageBox.warning(self, "Warning", f"Market '{name}' already exists!")
             return
         market[name] = {'active': True, 'symbols_config': {}}
         self.refresh_symbols()
-        self.status(f"Đã thêm market: {name}")
+        self.status(f"Added market: {name}")
 
     def add_symbols_config(self):
         meta = self._selected_symbol_meta()
         if not meta or meta['level'] != 1:
-            QMessageBox.warning(self, "Yêu cầu chọn", "Vui lòng chọn Market để thêm Symbols Config!")
+            QMessageBox.warning(self, "Selection Required", "Select a market before adding a Symbols Config!")
             return
-        name, ok = QInputDialog.getText(self, "Thêm Symbols Config", "Nhập tên (VD: BTC, ETH):")
+        name, ok = QInputDialog.getText(self, "Add Symbols Config", "Enter a name (e.g. BTC, ETH):")
         if not ok or not name:
             return
         name = name.upper()
         node, _p, _k = self._resolve_symbol(meta['keys'])
         container = node['symbols_config']
         if name in container:
-            QMessageBox.warning(self, "Cảnh báo", f"Symbols Config '{name}' đã tồn tại!")
+            QMessageBox.warning(self, "Warning", f"Symbols Config '{name}' already exists!")
             return
         container[name] = {'active': False, 'symbols': {}}
         self.refresh_symbols()
-        self.status(f"Đã thêm symbols config: {name}")
+        self.status(f"Added symbols config: {name}")
 
     def add_symbols(self):
         meta = self._selected_symbol_meta()
         if not meta or meta['level'] != 2:
-            QMessageBox.warning(self, "Yêu cầu chọn", "Vui lòng chọn Symbols Config để thêm Symbols!")
+            QMessageBox.warning(self, "Selection Required", "Select a Symbols Config before adding symbols!")
             return
-        name, ok = QInputDialog.getText(self, "Thêm Symbols", "Nhập tên symbol (VD: BTCUSD):")
+        name, ok = QInputDialog.getText(self, "Add Symbols", "Enter a symbol name (e.g. BTCUSD):")
         if not ok or not name:
             return
         name = name.upper()
         node, _p, _k = self._resolve_symbol(meta['keys'])
         container = node['symbols']
         if name in container:
-            QMessageBox.warning(self, "Cảnh báo", f"Symbol '{name}' đã tồn tại!")
+            QMessageBox.warning(self, "Warning", f"Symbol '{name}' already exists!")
             return
         container[name] = {'active': True, 'variants': {}}
         self.refresh_symbols()
-        self.status(f"Đã thêm symbol: {name}")
+        self.status(f"Added symbol: {name}")
 
     def add_variant(self):
         meta = self._selected_symbol_meta()
         if not meta or meta['level'] != 3:
-            QMessageBox.warning(self, "Yêu cầu chọn", "Vui lòng chọn Symbol để thêm Variant!")
+            QMessageBox.warning(self, "Selection Required", "Select a symbol before adding a variant!")
             return
-        name, ok = QInputDialog.getText(self, "Thêm Variant", "Nhập tên variant:")
+        name, ok = QInputDialog.getText(self, "Add Variant", "Enter a variant name:")
         if not ok or not name:
             return
         node, _p, _k = self._resolve_symbol(meta['keys'])
         container = node['variants']
         if name in container:
-            QMessageBox.warning(self, "Cảnh báo", f"Variant '{name}' đã tồn tại!")
+            QMessageBox.warning(self, "Warning", f"Variant '{name}' already exists!")
             return
         container[name] = {'active': True}
         self.refresh_symbols()
-        self.status(f"Đã thêm variant: {name}")
+        self.status(f"Added variant: {name}")
 
     def edit_symbol_item(self):
         meta = self._selected_symbol_meta()
         if not meta:
-            self.status("Vui lòng chọn item để sửa")
+            self.status("Select an item to edit")
             return
         _node, parent, old = self._resolve_symbol(meta['keys'])
-        new, ok = QInputDialog.getText(self, "Sửa tên", "Nhập tên mới:", text=old)
+        new, ok = QInputDialog.getText(self, "Edit Name", "Enter a new name:", text=old)
         if not ok or not new or new == old:
             return
         new = new.upper() if meta['level'] >= 2 else new.title()
         if new in parent:
-            QMessageBox.warning(self, "Cảnh báo", f"Tên '{new}' đã tồn tại!")
+            QMessageBox.warning(self, "Warning", f"Name '{new}' already exists!")
             return
-        # đổi key GIỮ NGUYÊN thứ tự: dựng dict mới rồi thay nội dung tại chỗ
+        # Rename the key while PRESERVING order: build a new dict, then replace contents in place.
         rebuilt = {(new if k == old else k): v for k, v in parent.items()}
         parent.clear()
         parent.update(rebuilt)
         self.refresh_symbols()
-        self.status(f"Đã đổi tên: {old} → {new}")
+        self.status(f"Renamed: {old} → {new}")
 
     def delete_symbol_item(self):
         meta = self._selected_symbol_meta()
         if not meta:
-            self.status("Vui lòng chọn item để xóa")
+            self.status("Select an item to delete")
             return
         _node, parent, key = self._resolve_symbol(meta['keys'])
-        if QMessageBox.question(self, "Xác nhận xóa", f"Bạn có chắc muốn xóa '{key}'?") \
+        if QMessageBox.question(self, "Confirm Delete", f"Are you sure you want to delete '{key}'?") \
                 != QMessageBox.Yes:
             return
         parent.pop(key, None)
         self.refresh_symbols()
-        self.status(f"Đã xóa: {key}")
+        self.status(f"Deleted: {key}")
 
     # ---------------- Tab Timeframes ----------------
     def _build_timeframes_tab(self):
         w = QWidget()
         lay = QVBoxLayout(w)
         ctrl = QHBoxLayout()
-        for text, fn in [("Thêm", self.add_timeframe), ("Sửa", self.edit_timeframe),
-                         ("Xóa", self.delete_timeframe)]:
+        for text, fn in [("Add", self.add_timeframe), ("Edit", self.edit_timeframe),
+                 ("Delete", self.delete_timeframe)]:
             b = QPushButton(text)
             b.clicked.connect(fn)
             ctrl.addWidget(b)
@@ -814,7 +814,7 @@ class UnifiedConfigManager(QMainWindow):
             self._guard = True
             self._paint_bool_item(item, checked)
             self._guard = False
-            self.status(f"Đã {'bật' if checked else 'tắt'} {field} cho '{meta['key']}'")
+            self.status(f"{field} {'enabled' if checked else 'disabled'} for '{meta['key']}'")
 
     def add_timeframe(self):
         dlg = TimeframeDialog(self, self.timeframes_data)
@@ -825,12 +825,12 @@ class UnifiedConfigManager(QMainWindow):
             self.timeframes_data['timeframes'] = dict(
                 sorted(tfs.items(), key=lambda x: x[1].get('minutes', 0)))
             self.refresh_timeframes()
-            self.status(f"Đã thêm timeframe '{key}'")
+            self.status(f"Added timeframe '{key}'")
 
     def edit_timeframe(self, *args):
         idx = self.tf_view.currentIndex()
         if not idx.isValid():
-            self.status("Vui lòng chọn một timeframe để sửa")
+            self.status("Select a timeframe to edit")
             return
         key = self.tf_model.item(idx.row(), 0).text()
         dlg = TimeframeDialog(self, self.timeframes_data, edit_key=key)
@@ -843,31 +843,31 @@ class UnifiedConfigManager(QMainWindow):
             self.timeframes_data['timeframes'] = dict(
                 sorted(tfs.items(), key=lambda x: x[1].get('minutes', 0)))
             self.refresh_timeframes()
-            self.status(f"Đã cập nhật timeframe '{new_key}'")
+            self.status(f"Updated timeframe '{new_key}'")
 
     def delete_timeframe(self):
         idx = self.tf_view.currentIndex()
         if not idx.isValid():
-            self.status("Vui lòng chọn một timeframe để xóa")
+            self.status("Select a timeframe to delete")
             return
         key = self.tf_model.item(idx.row(), 0).text()
-        if QMessageBox.question(self, "Xác nhận", f"Xóa timeframe '{key}'?") != QMessageBox.Yes:
+        if QMessageBox.question(self, "Confirm", f"Delete timeframe '{key}'?") != QMessageBox.Yes:
             return
         self.timeframes_data.get('timeframes', {}).pop(key, None)
         self.refresh_timeframes()
-        self.status(f"Đã xóa timeframe '{key}'")
+        self.status(f"Deleted timeframe '{key}'")
 
     # ---------------- Tab Custom Timeframes ----------------
     def _build_custom_tab(self):
         w = QWidget()
         lay = QVBoxLayout(w)
-        self.custom_enable = QCheckBox("Bật Custom Timeframes")
+        self.custom_enable = QCheckBox("Enable Custom Timeframes")
         self.custom_enable.toggled.connect(self._on_custom_enable)
         lay.addWidget(self.custom_enable)
 
         ctrl = QHBoxLayout()
-        for text, fn in [("Thêm", self.add_custom_timeframe), ("Sửa", self.edit_custom_timeframe),
-                         ("Xóa", self.delete_custom_timeframe)]:
+        for text, fn in [("Add", self.add_custom_timeframe), ("Edit", self.edit_custom_timeframe),
+                 ("Delete", self.delete_custom_timeframe)]:
             b = QPushButton(text)
             b.clicked.connect(fn)
             ctrl.addWidget(b)
@@ -895,7 +895,7 @@ class UnifiedConfigManager(QMainWindow):
             return
         ct = self.timeframes_data.setdefault('custom_timeframes', {'enable': False, 'custom_intervals': {}})
         ct['enable'] = bool(checked)
-        self.status("Đã cập nhật trạng thái Custom Timeframes")
+        self.status("Updated Custom Timeframes status")
 
     def refresh_custom(self):
         self._guard = True
@@ -920,12 +920,12 @@ class UnifiedConfigManager(QMainWindow):
             ct['custom_intervals'] = dict(sorted(intervals.items(),
                                                  key=lambda x: x[1].get('minutes', 0)))
             self.refresh_custom()
-            self.status(f"Đã thêm custom timeframe '{key}'")
+            self.status(f"Added custom timeframe '{key}'")
 
     def edit_custom_timeframe(self, *args):
         idx = self.custom_view.currentIndex()
         if not idx.isValid():
-            self.status("Vui lòng chọn một custom timeframe để sửa")
+            self.status("Select a custom timeframe to edit")
             return
         key = self.custom_model.item(idx.row(), 0).text()
         dlg = CustomTimeframeDialog(self, self.timeframes_data, edit_key=key)
@@ -938,29 +938,29 @@ class UnifiedConfigManager(QMainWindow):
             self.timeframes_data['custom_timeframes']['custom_intervals'] = dict(
                 sorted(intervals.items(), key=lambda x: x[1].get('minutes', 0)))
             self.refresh_custom()
-            self.status(f"Đã cập nhật custom timeframe '{new_key}'")
+            self.status(f"Updated custom timeframe '{new_key}'")
 
     def delete_custom_timeframe(self):
         idx = self.custom_view.currentIndex()
         if not idx.isValid():
-            self.status("Vui lòng chọn một custom timeframe để xóa")
+            self.status("Select a custom timeframe to delete")
             return
         key = self.custom_model.item(idx.row(), 0).text()
-        if QMessageBox.question(self, "Xác nhận", f"Xóa custom timeframe '{key}'?") != QMessageBox.Yes:
+        if QMessageBox.question(self, "Confirm", f"Delete custom timeframe '{key}'?") != QMessageBox.Yes:
             return
         self.timeframes_data.get('custom_timeframes', {}).get('custom_intervals', {}).pop(key, None)
         self.refresh_custom()
-        self.status(f"Đã xóa custom timeframe '{key}'")
+        self.status(f"Deleted custom timeframe '{key}'")
 
-    # ---------------- Tab Continuous Fetch (MỚI) ----------------
+    # ---------------- Continuous Fetch tab (NEW) ----------------
     def _build_continuous_tab(self):
         w = QWidget()
         outer = QVBoxLayout(w)
 
-        # --- Nhóm 1: Cấu hình (giữ logic cũ) ---
-        box = QGroupBox("Cấu hình (continuous_fetch_mode.json)")
+        # --- Group 1: Configuration (preserve existing behavior) ---
+        box = QGroupBox("Configuration (continuous_fetch_mode.json)")
         form = QFormLayout(box)
-        self.cont_continuous = QCheckBox("Bật chế độ continuous")
+        self.cont_continuous = QCheckBox("Enable continuous mode")
         self.cont_continuous.toggled.connect(
             lambda v: self._set_continuous('continuous', bool(v)))
         form.addRow("continuous:", self.cont_continuous)
@@ -972,15 +972,15 @@ class UnifiedConfigManager(QMainWindow):
         form.addRow("continuous_sleep_interval (s):", self.cont_continuous_sleep)
         outer.addWidget(box)
 
-        # --- Nhóm 2: Điều khiển tiến trình continuous_fetch.py ---
-        ctrl = QGroupBox("Điều khiển tiến trình (continuous_fetch.py)")
+        # --- Group 2: continuous_fetch.py process controls ---
+        ctrl = QGroupBox("Process Controls (continuous_fetch.py)")
         cl = QVBoxLayout(ctrl)
         row = QHBoxLayout()
-        self.btn_start = QPushButton("▶ Bắt đầu")
+        self.btn_start = QPushButton("▶ Start")
         self.btn_start.setObjectName("primary")
-        self.btn_pause = QPushButton("Tạm dừng")
-        self.btn_resume = QPushButton("Tiếp tục")
-        self.btn_stop = QPushButton("Thoát")
+        self.btn_pause = QPushButton("Pause")
+        self.btn_resume = QPushButton("Resume")
+        self.btn_stop = QPushButton("Exit")
         self.btn_start.clicked.connect(self._start_fetch)
         self.btn_pause.clicked.connect(self._pause_fetch)
         self.btn_resume.clicked.connect(self._resume_fetch)
@@ -988,18 +988,18 @@ class UnifiedConfigManager(QMainWindow):
         for b in (self.btn_start, self.btn_pause, self.btn_resume, self.btn_stop):
             row.addWidget(b)
         row.addStretch(1)
-        self.proc_status = QLabel("● Đã dừng")
+        self.proc_status = QLabel("● Stopped")
         row.addWidget(self.proc_status)
         cl.addLayout(row)
         outer.addWidget(ctrl)
 
-        # --- Nhóm 3: Log realtime ---
+        # --- Group 3: Real-time log ---
         log_box = QGroupBox("Log")
         ll = QVBoxLayout(log_box)
         top = QHBoxLayout()
-        self.autoscroll_cb = QCheckBox("Tự cuộn")
+        self.autoscroll_cb = QCheckBox("Auto-scroll")
         self.autoscroll_cb.setChecked(True)
-        clear_btn = QPushButton("Xóa log")
+        clear_btn = QPushButton("Clear Log")
         clear_btn.clicked.connect(lambda: self.log_view.clear())
         top.addWidget(self.autoscroll_cb)
         top.addStretch(1)
@@ -1016,7 +1016,7 @@ class UnifiedConfigManager(QMainWindow):
         self._update_proc_buttons()
         return w
 
-    # ---------------- Điều khiển tiến trình continuous_fetch ----------------
+    # ---------------- continuous_fetch process controls ----------------
     def _fetch_running(self):
         return self.proc is not None and self.proc.state() != QProcess.NotRunning
 
@@ -1030,15 +1030,15 @@ class UnifiedConfigManager(QMainWindow):
 
     def _start_fetch(self):
         if self._fetch_running():
-            return                                   # semaphore = 1: không chạy chồng
+            return                                   # Semaphore = 1: do not run overlapping instances.
         errs = self.validate_before_save()
         if errs:
-            QMessageBox.critical(self, "Không thể chạy — lỗi validate",
+            QMessageBox.critical(self, "Cannot Start — Validation Error",
                                  "\n".join(f"• {e}" for e in errs))
             return
-        self.save_all()                              # tiến trình con đọc config TỪ ĐĨA
-        # Chạy bằng `-m` với cwd = repo root: daemon dùng absolute import theo package,
-        # nên cwd phải là thư mục CHA của `ingestion/`, không phải chính nó.
+        self.save_all()                              # The child process reads config FROM DISK.
+        # Run with `-m` and cwd = repo root: the daemon uses absolute package imports,
+        # so cwd must be the PARENT directory of `ingestion/`, not the package directory itself.
         project_root = Path(__file__).resolve().parent.parent
         module = "ingestion.continuous_fetch"
         self._outbuf = b""
@@ -1046,7 +1046,7 @@ class UnifiedConfigManager(QMainWindow):
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUNBUFFERED", "1")          # log realtime, không block-buffer
+        env.insert("PYTHONUNBUFFERED", "1")          # Real-time logs; disable block buffering.
         self.proc.setProcessEnvironment(env)
         self.proc.setWorkingDirectory(str(project_root))
         self.proc.readyReadStandardOutput.connect(self._read_proc)
@@ -1055,7 +1055,7 @@ class UnifiedConfigManager(QMainWindow):
         self._append_log(f"$ {sys.executable} -m {module}")
         self.proc.start(sys.executable, ["-m", module])
         self._update_proc_buttons()
-        self.status("Đã khởi chạy continuous_fetch")
+        self.status("Started continuous_fetch")
 
     def _read_proc(self):
         if self.proc is None:
@@ -1063,46 +1063,46 @@ class UnifiedConfigManager(QMainWindow):
         self._outbuf += bytes(self.proc.readAllStandardOutput())
         if b"\n" not in self._outbuf:
             return
-        *lines, self._outbuf = self._outbuf.split(b"\n")  # giữ lại đuôi dở
+        *lines, self._outbuf = self._outbuf.split(b"\n")  # Keep the incomplete trailing fragment.
         self._append_log(b"\n".join(lines).decode("utf-8", "replace"))
 
     def _send_signal(self, sig, note):
         if not self._fetch_running():
             return
         pid = self.proc.processId()
-        if pid <= 0:                                 # GUARD: chặn os.kill(0/-1) = giết group
+        if pid <= 0:                                 # GUARD: prevent os.kill(0/-1) from signaling the process group.
             return
         try:
             os.kill(pid, sig)
-        except (ProcessLookupError, OSError) as e:   # tiến trình có thể vừa chết
-            self._append_log(f"[GUI] Không gửi được tín hiệu: {e}")
+        except (ProcessLookupError, OSError) as e:   # The process may have just exited.
+            self._append_log(f"[GUI] Failed to send signal: {e}")
             return
         self.status(note)
 
     def _pause_fetch(self):
-        self._send_signal(signal.SIGUSR1, "Đã gửi tín hiệu TẠM DỪNG")
+        self._send_signal(signal.SIGUSR1, "Pause signal sent")
         self._paused = True
         self._update_proc_buttons()
 
     def _resume_fetch(self):
-        self._send_signal(signal.SIGUSR2, "Đã gửi tín hiệu TIẾP TỤC")
+        self._send_signal(signal.SIGUSR2, "Resume signal sent")
         self._paused = False
         self._update_proc_buttons()
 
     def _stop_fetch(self):
-        self._send_signal(signal.SIGTERM, "Đã gửi tín hiệu THOÁT")
+        self._send_signal(signal.SIGTERM, "Exit signal sent")
 
     def _on_proc_finished(self, code, status):
-        if self._outbuf:                             # flush đuôi còn lại
+        if self._outbuf:                             # Flush the remaining trailing fragment.
             self._append_log(self._outbuf.decode("utf-8", "replace"))
             self._outbuf = b""
-        self._append_log(f"[GUI] Tiến trình kết thúc (exit code {code}).")
+        self._append_log(f"[GUI] Process exited (exit code {code}).")
         self.proc = None
         self._paused = False
         self._update_proc_buttons()
 
     def _on_proc_error(self, err):
-        self._append_log(f"[GUI] Lỗi tiến trình: {err}")
+        self._append_log(f"[GUI] Process error: {err}")
         if not self._fetch_running():
             self.proc = None
             self._paused = False
@@ -1115,21 +1115,21 @@ class UnifiedConfigManager(QMainWindow):
         self.btn_resume.setEnabled(running and self._paused)
         self.btn_stop.setEnabled(running)
         if not running:
-            self.proc_status.setText("● Đã dừng")
+            self.proc_status.setText("● Stopped")
             self.proc_status.setStyleSheet("color:#a0a4ab;")
         elif self._paused:
-            self.proc_status.setText(f"● Đã tạm dừng (PID {self.proc.processId()})")
+            self.proc_status.setText(f"● Paused (PID {self.proc.processId()})")
             self.proc_status.setStyleSheet("color:#e0b050;")
         else:
-            self.proc_status.setText(f"● Đang chạy (PID {self.proc.processId()})")
+            self.proc_status.setText(f"● Running (PID {self.proc.processId()})")
             self.proc_status.setStyleSheet("color:#7ee2a8;")
 
     def closeEvent(self, event):
-        # Đóng app khi đang chạy → hỏi rồi dừng sạch (SIGTERM → SIGKILL fallback).
+        # If closing while running, ask first and shut down cleanly (SIGTERM -> SIGKILL fallback).
         if self._fetch_running():
             r = QMessageBox.question(
-                self, "Đang chạy continuous_fetch",
-                "Tiến trình fetch đang chạy. Dừng tiến trình và thoát?",
+                self, "continuous_fetch is running",
+                "The fetch process is running. Stop it and exit?",
                 QMessageBox.Yes | QMessageBox.No)
             if r != QMessageBox.Yes:
                 event.ignore()
@@ -1141,7 +1141,7 @@ class UnifiedConfigManager(QMainWindow):
                 except (ProcessLookupError, OSError):
                     pass
             if self.proc is not None and not self.proc.waitForFinished(3000):
-                self.proc.kill()                     # SIGKILL fallback — chống orphan
+                self.proc.kill()                     # SIGKILL fallback — prevent an orphan process.
                 self.proc.waitForFinished(2000)
         event.accept()
 
@@ -1157,7 +1157,7 @@ class UnifiedConfigManager(QMainWindow):
         fm = self.continuous_data.setdefault('fetch_mode', {})
         node = fm.setdefault(name, {'name': name, 'value': value})
         node['value'] = value
-        self.status(f"Đã cập nhật continuous.{name} = {value}")
+        self.status(f"Updated continuous.{name} = {value}")
 
     def refresh_continuous(self):
         self._guard = True
@@ -1177,8 +1177,8 @@ class UnifiedConfigManager(QMainWindow):
             self.timeframes_data = load_json(self.base_path / CONFIG_FILES['timeframes'])
             self.continuous_data = load_json(self.base_path / CONFIG_FILES['continuous'])
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi tải config", str(e))
-            self.status(f"Không thể tải config: {e}")
+            QMessageBox.critical(self, "Config Load Error", str(e))
+            self.status(f"Could not load config: {e}")
             return
         self.refresh_exchange()
         self.refresh_historical()
@@ -1186,34 +1186,34 @@ class UnifiedConfigManager(QMainWindow):
         self.refresh_timeframes()
         self.refresh_custom()
         self.refresh_continuous()
-        self.status("Đã tải tất cả config thành công!")
+        self.status("All config files loaded successfully!")
 
     def validate_before_save(self):
-        """Validate nhẹ (defensive) trước khi ghi. Trả về list lỗi."""
+        """Perform lightweight defensive validation before writing. Return a list of errors."""
         errors = []
         tfs = self.timeframes_data.get('timeframes', {}) or {}
         for key, val in tfs.items():
             if not TF_KEY_RE.match(key):
-                errors.append(f"Timeframe key sai định dạng: '{key}'")
+                errors.append(f"Invalid timeframe key format: '{key}'")
             if 'minutes' not in val:
-                errors.append(f"Timeframe '{key}' thiếu 'minutes'")
+                errors.append(f"Timeframe '{key}' is missing 'minutes'")
         ct = self.timeframes_data.get('custom_timeframes', {}) or {}
         for key, val in (ct.get('custom_intervals', {}) or {}).items():
             if not TF_KEY_RE.match(key):
-                errors.append(f"Custom TF key sai định dạng: '{key}'")
+                errors.append(f"Invalid custom TF key format: '{key}'")
             src = val.get('source')
             if src not in tfs:
-                errors.append(f"Custom TF '{key}' có source '{src}' không tồn tại")
+                errors.append(f"Custom TF '{key}' references missing source '{src}'")
             elif val.get('minutes', 0) % tfs[src]['minutes'] != 0:
-                errors.append(f"Custom TF '{key}' không chia hết cho source '{src}'")
+                errors.append(f"Custom TF '{key}' is not divisible by source '{src}'")
         return errors
 
     def save_all(self):
         errors = self.validate_before_save()
         if errors:
-            QMessageBox.critical(self, "Không thể lưu — có lỗi validate",
+            QMessageBox.critical(self, "Cannot Save — Validation Errors",
                                  "\n".join(f"• {e}" for e in errors))
-            self.status("Lưu bị chặn do lỗi validate.")
+            self.status("Save blocked due to validation errors.")
             return
         targets = [
             (CONFIG_FILES['exchange'], self.exchange_data),
@@ -1229,10 +1229,10 @@ class UnifiedConfigManager(QMainWindow):
             except Exception as e:
                 failed.append(f"{fname}: {e}")
         if failed:
-            QMessageBox.critical(self, "Lỗi khi lưu", "\n".join(failed))
-            self.status("Có file lưu thất bại.")
+            QMessageBox.critical(self, "Save Error", "\n".join(failed))
+            self.status("One or more files failed to save.")
         else:
-            self.status("Đã lưu tất cả config thành công (atomic)!")
+            self.status("All config files saved successfully (atomic)!")
 
     # =================== Theme ===================
     def _paint_bool_item(self, item, checked):
@@ -1304,7 +1304,7 @@ class UnifiedConfigManager(QMainWindow):
             """
         app.setPalette(pal)
         app.setStyleSheet(qss)
-        # vẽ lại màu bool cho khớp (foreground phụ thuộc theme)
+        # Repaint boolean colors to match the theme (foreground depends on the theme).
         if hasattr(self, 'exchange_model'):
             self.refresh_exchange()
             self.refresh_symbols()
