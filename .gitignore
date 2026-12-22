@@ -18,8 +18,8 @@ data/
 .claude/
 
 # Personal documents that are not part of the project
-CV.tex
-CV.pdf
+*.tex
+*.pdf
 
 # LaTeX build artefacts
 *.aux
