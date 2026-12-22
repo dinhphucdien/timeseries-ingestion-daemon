@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import tiledb
 
+from ingestion.api_fetch import _setup_nonblocking_logging
 from ingestion.calculate_tf_and_custom_tf import Calculate_Tf_And_CustomTF
 from ingestion.config_fetch_data import build_array_path
 from ingestion.database import DatabaseManager
@@ -218,6 +219,71 @@ def test_cent_level_price_differences_are_preserved(manager, array_path):
     assert np.float32(131072.01) == np.float32(131072.02)
 
 
+# ── Identical candles are never written twice ────────────────────────────────
+
+def cells_on_disk(path):
+    """Cells physically stored, overwritten versions included — not what a query returns."""
+    return sum(f.cell_num for f in tiledb.array_fragments(path))
+
+
+def test_rewriting_identical_candles_writes_nothing(manager):
+    """TileDB keeps an overwritten cell forever and consolidation does not reclaim it,
+    so a fetch that returns candles we already have must not reach the disk at all."""
+    candles = make_candles(200)
+    path = build_array_path("Cryptocurrency", "BTC", "RT_SAME")
+    assert manager.batch_insert_data("Cryptocurrency", "BTC", "RT_SAME", "1h", candles) == 200
+
+    assert manager.batch_insert_data("Cryptocurrency", "BTC", "RT_SAME", "1h", candles) == 0
+    assert manager.batch_insert_data("Cryptocurrency", "BTC", "RT_SAME", "1h", candles[::-1].copy()) == 0
+
+    assert cells_on_disk(path) == 200
+
+
+def test_only_new_and_revised_candles_are_written(manager):
+    """An overlapping batch: 50 unchanged candles, one the exchange has revised since,
+    and 3 new ones. Exactly the last two groups are written, and the revision wins."""
+    candles = make_candles(54)
+    path = build_array_path("Cryptocurrency", "BTC", "RT_OVERLAP")
+    manager.batch_insert_data("Cryptocurrency", "BTC", "RT_OVERLAP", "1h", candles[:51])
+
+    batch = candles.copy()
+    batch[50, 4] += 0.01
+    assert manager.batch_insert_data("Cryptocurrency", "BTC", "RT_OVERLAP", "1h", batch) == 4
+
+    np.testing.assert_array_equal(manager.query_candles(path, 60, 0, START_MS + 100 * HOUR_MS), batch)
+    assert cells_on_disk(path) == 51 + 4
+
+
+def test_filling_several_gaps_writes_only_the_missing_candles(manager):
+    candles = make_candles(100)
+    missing = np.isin(np.arange(100), [3, 4, 40, 77, 78, 79])
+    path = build_array_path("Cryptocurrency", "BTC", "RT_GAPS")
+    manager.batch_insert_data("Cryptocurrency", "BTC", "RT_GAPS", "1h", candles[~missing])
+
+    assert manager.batch_insert_data("Cryptocurrency", "BTC", "RT_GAPS", "1h", candles) == 6
+    np.testing.assert_array_equal(manager.query_candles(path, 60, 0, START_MS + 200 * HOUR_MS), candles)
+    assert cells_on_disk(path) == 100
+
+
+@pytest.fixture
+def thread_safe_logging():
+    """What both entry points do first: picologging's own handlers can deadlock when the
+    write pool logs from several threads (see _QueueSink)."""
+    listener = _setup_nonblocking_logging()
+    yield
+    listener.stop()
+
+
+def test_flushing_several_timeframes_counts_all_of_them(manager, thread_safe_logging):
+    """The count decides whether to consolidate; it is keyed by symbol, so timeframes
+    of one symbol must add up instead of overwriting each other. The symbol is new, so
+    this also has both timeframes racing to create its array."""
+    tasks = [("Cryptocurrency", "BTC", "RT_COUNT", "1h", make_candles(5)),
+             ("Cryptocurrency", "BTC", "RT_COUNT", "1d", make_candles(2, step=24 * HOUR_MS))]
+    assert manager.batch_insert_multi(tasks) == {"RT_COUNT": 7}
+    assert manager.batch_insert_multi(tasks) == {"RT_COUNT": 0}
+
+
 # ── consolidate ───────────────────────────────────────────────────────────────
 
 def test_consolidate_merges_fragments_without_losing_data(manager, array_path):
@@ -235,6 +301,29 @@ def test_consolidate_merges_fragments_without_losing_data(manager, array_path):
 
     after = manager.query_candles(array_path, 60, 0, START_MS + 100 * HOUR_MS)
     np.testing.assert_array_equal(after, before)
+
+
+def test_consolidation_leaves_the_bulk_of_the_history_alone(manager, array_path):
+    """Storing one new candle must not rewrite years of history. Tiered consolidation
+    merges the small new fragments with each other and keeps the large one as it is.
+    (Prices are random because fragment SIZE decides, and a straight line compresses to nothing.)"""
+    n = 50_000
+    history = make_candles(n)
+    history[:, 1:] = np.random.default_rng(0).random((n, 5))
+    manager._write_single(array_path, 60, history, "BTCUSD", "1h", history[:, 0].astype(np.int64))
+    bulk = tiledb.array_fragments(array_path)[0].uri
+
+    for i in range(12):
+        one = make_candles(1, first_ts=START_MS + (n + i) * HOUR_MS)
+        manager._write_single(array_path, 60, one, "BTCUSD", "1h", one[:, 0].astype(np.int64))
+        manager.consolidate_array(array_path)
+
+    fragments = [f.uri for f in tiledb.array_fragments(array_path)]
+    assert bulk in fragments, "the large fragment was rewritten"
+    assert len(fragments) <= 3, "small fragments must not pile up either"
+    out = manager.query_candles(array_path, 60, 0, START_MS + 2 * n * HOUR_MS)
+    np.testing.assert_array_equal(out[:n], history)
+    assert len(out) == n + 12 and np.all(np.diff(out[:, 0]) == HOUR_MS)
 
 
 def test_consolidating_a_missing_array_is_a_no_op(manager, tmp_path):

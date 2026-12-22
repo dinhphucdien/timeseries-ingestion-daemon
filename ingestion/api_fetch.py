@@ -4,9 +4,10 @@ import sys
 import time
 import asyncio
 import threading
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import takewhile
 from typing import Dict, List, Tuple, Optional
 
 import socket
@@ -17,7 +18,7 @@ import aiohttp
 import numpy as np
 import tiledb
 import picologging as logging
-from picologging.handlers import QueueHandler, QueueListener
+from picologging.handlers import QueueListener
 
 from ingestion.config_fetch_data import (
     CUSTOM_TIMEFRAMES, HISTORICAL_DATA_CONFIG, SYMBOLS_CONFIG,
@@ -28,7 +29,7 @@ from ingestion.cache_timestamp import CacheManager
 from ingestion.timestamp_scanner import TimestampScanner
 from ingestion.exchange_utils import (
     ExchangeURLBuilder, ExchangeFormatter, RateLimiter, _VARIANT_LOOKUP,
-    _EXCHANGE_TS_FORMAT,
+    _EXCHANGE_TS_FORMAT, _EXCHANGE_WINDOW_KEYS, _EXCHANGE_MAX_LIMIT,
 )
 
 logger = logging.getLogger('api_fetch')
@@ -49,7 +50,7 @@ _MF_ACTIVE      = _MF["active"]["value"]
 _MF_UNLIMITED   = _MF["unlimited"]["value"]
 _MF_MAX_WORKERS = _MF["max_workers"]["value"]
 
-# fetch_all=True => binary-search the API for the earliest available timestamp.
+# fetch_all=True => ask the API for the first candle it has (see _first_candle_async).
 # fetch_all=False => start_date is configured; use _calculate_start_ts() directly.
 _FETCH_ALL_ACTIVE: bool = (
     HISTORICAL_DATA_CONFIG
@@ -67,6 +68,15 @@ _SCAN_MODE_ACTIVE: bool = (
 )
 
 _EMPTY_CANDLES: np.ndarray = np.empty((0, 6), dtype=np.float64)
+
+# Outcome of asking the exchange for one ticker variant: new candles · right ticker but nothing new yet ·
+# nothing usable · rejected.
+_GOT_NEW, _NO_NEW, _NOTHING, _REJECTED = range(4)
+
+
+class RequestRejected(Exception):
+    """The exchange answered 400/422: a parameter is wrong (unsupported timeframe or ticker), so retrying is useless."""
+
 
 # ── Per-exchange concurrency "lanes", rate, and backoff — read once ──────────
 # Each "lane" is one concurrent semaphore slot with its own rate_limit.
@@ -212,8 +222,13 @@ class AsyncRequestBatcher:
         url: str,
         params: dict,
         exchange: str,
+        strict: bool = False,
     ) -> np.ndarray:
-        """Make one request with retry and 429/Retry-After backoff. Return ndarray(N,6) float64."""
+        """
+        Make one request with retry and 429/Retry-After backoff. Return ndarray(N,6) float64.
+        Once retries are exhausted: strict=False => empty array; strict=True => raise (for callers that must
+        tell "the request failed" apart from "there are no candles").
+        """
         backoff_base = _EXCHANGE_BACKOFF_BASE.get(exchange, 2.0)
         max_backoff = _EXCHANGE_MAX_BACKOFF.get(exchange, 30.0)
         async with semaphore:
@@ -234,6 +249,8 @@ class AsyncRequestBatcher:
                             )
                             await asyncio.sleep(delay)
                             continue
+                        if resp.status in (400, 422):
+                            raise RequestRejected(f"HTTP {resp.status}: {(await resp.text())[:160]}")
                         if resp.status != 200:
                             logger.warning(
                                 f"HTTP {resp.status} from {exchange}, retry {attempt+1}/{self.MAX_RETRIES}"
@@ -243,9 +260,13 @@ class AsyncRequestBatcher:
                         raw = await resp.read()
                         rate_limiter.recover()
                         return ExchangeFormatter.parse_response(raw, exchange)
+                except RequestRejected:
+                    raise
                 except Exception as e:
                     logger.warning(f"Fetch failed for {exchange}, attempt {attempt+1}: {e}")
                     await asyncio.sleep(min(backoff_base * (2 ** attempt), max_backoff))
+            if strict:
+                raise ConnectionError(f"{exchange}: gave up after {self.MAX_RETRIES} attempts")
             return _EMPTY_CANDLES
 
     async def fetch_batch(
@@ -254,28 +275,50 @@ class AsyncRequestBatcher:
         session: aiohttp.ClientSession,
         semaphore: asyncio.Semaphore,
         rate_limiter: "SlidingWindowRateLimiter",
-    ) -> np.ndarray:
+    ) -> List[Optional[np.ndarray]]:
         """
-        Fetch concurrently through a GLOBAL per-exchange semaphore and pacer (passed in and shared).
-        request_batch: [(url, params, request_info), ...]; info must include 'exchange'.
-        Return ndarray(N_total, 6) float64 by concatenating the results.
+        Fetch pages concurrently through a GLOBAL per-exchange semaphore and pacer (passed in and shared).
+        request_batch: [(url, params, info), ...]; info = {'exchange': name, 'open': open time of its first candle}.
+        Return one entry per page, in the same order: ndarray (N, 6) float64, possibly empty, or None if the page
+        could not be fetched. The first page to fail for good stops the batch: an exchange that is down or has
+        blocked us must not receive the hundreds of requests still queued.
 
         session/semaphore/rate_limiter are SHARED for the entire run (one event loop):
         prevents DNS storms and reuses connections; the cap of 80 is GLOBAL and the pacer spaces requests evenly.
         """
-        if not request_batch:
-            return _EMPTY_CANDLES
+        pages: List[Optional[np.ndarray]] = [None] * len(request_batch)
 
-        coros = [
-            self.fetch_single(session, semaphore, rate_limiter, url, params, info['exchange'])
-            for url, params, info in request_batch
-        ]
-        results: List[np.ndarray] = await asyncio.gather(*coros)
+        async def fetch_page(i: int) -> None:
+            url, params, info = request_batch[i]
+            pages[i] = await self.fetch_single(
+                session, semaphore, rate_limiter, url, params, info['exchange'], strict=True,
+            )
 
-        non_empty = [r for r in results if len(r) > 0]
-        if not non_empty:
-            return _EMPTY_CANDLES
-        return np.concatenate(non_empty)
+        # The NEWEST page goes alone as a probe: if even that one is rejected (RequestRejected), the exchange does
+        # not serve this ticker or timeframe. An old page proves nothing, some exchanges reject windows that are
+        # too far back. A normal pass has a single request anyway.
+        probe = max(range(len(request_batch)), key=lambda i: request_batch[i][2]['open'])
+        await fetch_page(probe)
+
+        todo = iter([i for i in range(len(request_batch)) if i != probe])
+        refused: List[int] = []
+
+        async def lane() -> None:
+            for i in todo:                             # All lanes draw from the same iterator, so pages go in order.
+                try:
+                    await fetch_page(i)
+                except RequestRejected:
+                    pages[i] = _EMPTY_CANDLES          # Not served by the exchange: an answer, not a failure.
+                    refused.append(i)
+                except ConnectionError as e:
+                    skipped = sum(1 for _ in todo)     # Exhausts the iterator: every lane stops after its current page.
+                    if skipped:
+                        logger.warning(f"{e}; not sending the {skipped} requests still queued")
+
+        await asyncio.gather(*[lane() for _ in range(min(len(request_batch) - 1, _HARD_CONCURRENCY_CAP))])
+        if refused:
+            logger.warning(f"{request_batch[0][2]['exchange']} does not serve {len(refused)} of the {len(pages)} windows asked for")
+        return pages
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -298,7 +341,7 @@ class DataFetcher:
         )
         self.exchange_url_builder = ExchangeURLBuilder()
         self.exchange_formatter = ExchangeFormatter()
-        self.rate_limiter = RateLimiter()              # Synchronous — used by binary search.
+        self.rate_limiter = RateLimiter()              # Synchronous limiter.
         self.async_batcher = AsyncRequestBatcher()
 
         # State
@@ -325,6 +368,8 @@ class DataFetcher:
         self._active_tfs: List[str] = []
         # "New candles written" flag — consolidate only when True (continuous and one-shot modes).
         self._consolidate_dirty: bool = False
+        # (symbol, TF) whose latest request was rejected with 400/422 for EVERY variant (exchange lacks that TF).
+        self.rejected: set[Tuple[str, str]] = set()
 
 
     # ── Shared HTTP per-exchange (1 session + semaphore + pacer GLOBAL) ──────────
@@ -532,13 +577,28 @@ class DataFetcher:
                 return exchange_name
         return None
 
+    def _variants_for(self, exchange: str, symbol: str, timeframe: str) -> List[str]:
+        """
+        Ticker variants in the order to try: the one that already worked comes first. A variant that builds the
+        SAME request as an earlier one is dropped (some exchanges normalise case, e.g. BTCUSD and btcusd).
+        """
+        variants = list(_VARIANT_LOOKUP.get(symbol.upper(), []))
+        cached = ExchangeURLBuilder._successful_symbols.get(f"{exchange}_{symbol}")
+        if cached:
+            variants = [cached] + [v for v in variants if v != cached]
+        unique: Dict[str, str] = {}
+        for v in variants:
+            request = ExchangeURLBuilder.get_request_params(exchange, v, timeframe, start_ts=0, end_ts=1, limit=1)
+            unique.setdefault(repr(request), v)
+        return list(unique.values())
+
     # ── Time range ─────────────────────────────────────────────────────────────
 
     def _calculate_time_range(self, timeframe: str) -> int:
         """Return end_ts, the most recent closed-candle boundary for the timeframe."""
         return self.timestamp_scanner.calc_tf._get_current_closed_candle_time(timeframe)
 
-    # ── Binary search for the earliest data start ─────────────────────────────
+    # ── First candle the exchange has ──────────────────────────────────────────
 
     def _find_earliest_data_start_for_symbol(
         self, market_category: str, symbol_category: str,
@@ -547,7 +607,7 @@ class DataFetcher:
         """Find the earliest data start available from the API for a symbol; cache in memory per run."""
         cache_key = f"{exchange}_{symbol}"
 
-        # In-memory cache — avoid repeating binary search for the same symbol in one run.
+        # In-memory cache — avoid repeating the search for the same symbol in one run.
         if cache_key in self.symbol_data_start_cache:
             cached_ts = self.symbol_data_start_cache[cache_key]
             logger.info(f"Cached start {cache_key}: {cached_ts}")
@@ -578,16 +638,7 @@ class DataFetcher:
             logger.info(f"Trying timeframe {tf_name} ({tf_minutes} minutes)")
             end_ts = self._calculate_time_range(tf_name)
 
-            # Variants — _VARIANT_LOOKUP is O(1), includes upper/lowercase forms and cached priority.
-            all_variants = list(_VARIANT_LOOKUP.get(symbol.upper(), []))
-            sym_cache_key = f"{exchange}_{symbol}"
-            cached_sym = ExchangeURLBuilder._successful_symbols.get(sym_cache_key)
-            if cached_sym:
-                if cached_sym in all_variants:
-                    all_variants.remove(cached_sym)
-                all_variants.insert(0, cached_sym)
-
-            for variant in all_variants:
+            for variant in self._variants_for(exchange, symbol, tf_name):
                 logger.info(f"  Trying variant {variant}...")
                 earliest_ts = self._find_data_start_with_binary_search(
                     exchange=exchange, variant=variant, timeframe=tf_name,
@@ -610,122 +661,122 @@ class DataFetcher:
         config_start_ts: int, end_ts: int,
         interval_ms: int,
     ) -> Optional[int]:
-        left  = config_start_ts
-        right = end_ts
-
-        logger.info(f"Binary search {variant} ({timeframe}): {left} → {right}")
-
-        url, base_params = ExchangeURLBuilder.get_request_params(
-            exchange=exchange, symbol=variant, timeframe=timeframe,
-            start_ts=left, end_ts=left, limit=1,
-        )
-        if not url:
-            return None
-
-        ts_format   = _EXCHANGE_TS_FORMAT.get(exchange, "milliseconds")
-        params_cfg  = EXCHANGE_CONFIGS.get(exchange, {}).get("format", {}).get("params", {})
-        start_key   = next((k for k, v in params_cfg.items() if v.get("value") == "{start}"), None)
-        end_key     = next((k for k, v in params_cfg.items() if v.get("value") == "{end}"),   None)
-
+        """Open time of the FIRST candle the exchange has in [config_start_ts, end_ts]; None if there is none."""
+        logger.info(f"Locating the first candle of {variant} ({timeframe}): {config_start_ts} -> {end_ts}")
         loop = asyncio.new_event_loop()
         try:
             asyncio.set_event_loop(loop)
-            return loop.run_until_complete(self._binary_search_async(
-                url, base_params, exchange, left, right,
-                interval_ms, ts_format, start_key, end_key, timeframe,
+            return loop.run_until_complete(self._first_candle_async(
+                exchange, variant, timeframe, config_start_ts, end_ts, interval_ms,
             ))
+        except RequestRejected as e:
+            logger.info(f"{exchange} rejected {variant} ({timeframe}): {e}")
+            return None
+        except Exception as e:
+            logger.error(f"Could not locate the first candle of {variant} ({timeframe}): {e}")
+            return None
         finally:
             loop.close()
             asyncio.set_event_loop(None)
 
-    async def _binary_search_async(
-        self, url: str, base_params: dict, exchange: str,
-        left: int, right: int, interval_ms: int,
-        ts_format: str, start_key: Optional[str], end_key: Optional[str],
-        timeframe: str,
+    async def _first_candle_async(
+        self, exchange: str, variant: str, timeframe: str,
+        left: int, right: int, candle_ms: int,
     ) -> Optional[int]:
-        timeout = aiohttp.ClientTimeout(total=30)
-        connector = aiohttp.TCPConnector(family=socket.AF_INET)
-        # Sequential binary search (one lane) — sliding-window 1/rate_limit req/s + 429 backoff.
+        """
+        Works for any exchange, without assuming which end of the requested window it answers from:
+          - anchored on start: the first answer already holds the first candle; a second request confirms
+            nothing precedes it.
+          - anchored on end: binary search. "Is there any candle at or before this point" is monotonic, so the
+            result is exact even when the history has holes.
+        """
+        max_limit = _EXCHANGE_MAX_LIMIT[exchange]
+        url, base_params = ExchangeURLBuilder.get_request_params(
+            exchange=exchange, symbol=variant, timeframe=timeframe, start_ts=left, end_ts=right, limit=max_limit,
+        )
+        if not url:
+            return None
         rate_per_lane = _EXCHANGE_RATE.get(exchange, 0.2)
-        rate_limiter = SlidingWindowRateLimiter(1.0 / rate_per_lane if rate_per_lane > 0 else 5.0)
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            if await self._check_api_async(session, rate_limiter, url, base_params, exchange):
-                logger.info(f"Data exists at the left bound {left}")
-                return left
+        pacer = SlidingWindowRateLimiter(1.0 / rate_per_lane if rate_per_lane > 0 else 5.0)
+        lane = asyncio.Semaphore(1)                                    # Sequential search: one lane.
+        connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), connector=connector) as session:
 
-            logger.info("No data at the left bound; starting binary search...")
-            earliest_ts: Optional[int] = None
-            iteration = 0
+            async def ask(lo: int, hi: int) -> np.ndarray:
+                """Ordinals (open time // candle_ms) of the returned candles that lie in [lo, hi], ascending."""
+                params = self._window_params(exchange, base_params, lo * candle_ms, hi * candle_ms, candle_ms)
+                candles = await self.async_batcher.fetch_single(
+                    session, lane, pacer, url, params, exchange, strict=True,
+                )
+                idx = np.unique(candles[:, 0].astype(np.int64) // candle_ms)
+                return idx[(idx >= lo) & (idx <= hi)]
 
-            while left <= right:
-                iteration += 1
-                mid = (left + right) // 2
-                logger.info(f"BS iter {iteration}: mid={mid} (left={left}, right={right})")
-
-                adj = mid // 1000 if ts_format == "seconds" else mid
-                params = dict(base_params)
-                if start_key: params[start_key] = str(adj)
-                if end_key:   params[end_key]   = str(adj)
-
-                if await self._check_api_async(session, rate_limiter, url, params, exchange):
-                    earliest_ts = mid
-                    right = mid - interval_ms
-                    logger.info(f"  Data found at {mid}; searching earlier (right={right})")
+            lo = left // candle_ms                                     # Invariant: no candle exists before `lo`.
+            found = await ask(lo, right // candle_ms)
+            if len(found) == 0:
+                return None
+            first, probe = int(found[0]), int(found[0]) - 1            # Invariant: `first` is a real candle.
+            while lo < first:
+                older = await ask(lo, probe)
+                if len(older) == 0:
+                    lo = probe + 1
+                    probe = (lo + first) // 2
                 else:
-                    left = mid + interval_ms
-                    logger.info(f"  No data at {mid}; moving right (left={left})")
+                    first = int(older[0])
+                    # Fewer candles than requested => most likely the start of history: probe right before it.
+                    probe = first - 1 if len(older) < max_limit else (lo + first) // 2
 
-            if earliest_ts is not None:
-                _dt = datetime.fromtimestamp(earliest_ts / 1000, tz=timezone(timedelta(hours=7))).strftime('%H:%M:%S %A/%d/%m/%Y')
-                logger.info(f"Binary search completed in {iteration} iterations for {timeframe}: earliest={earliest_ts} ({_dt})")
-            else:
-                logger.warning(f"Binary search found no data after {iteration} iterations for {timeframe}")
-            return earliest_ts
+        logger.info(f"First candle of {variant} ({timeframe}): {datetime.fromtimestamp(first * candle_ms / 1000, tz=timezone.utc)}")
+        return first * candle_ms
 
-    async def _check_api_async(
-        self, session: aiohttp.ClientSession, rate_limiter: SlidingWindowRateLimiter,
-        url: str, params: dict, exchange: str,
-    ) -> bool:
-        backoff_base = _EXCHANGE_BACKOFF_BASE.get(exchange, 2.0)
-        max_backoff = _EXCHANGE_MAX_BACKOFF.get(exchange, 30.0)
-        for attempt in range(3):
-            await rate_limiter.wait()
-            try:
-                async with session.get(url, params=params) as resp:
-                    if resp.status in (429, 418):
-                        rate_limiter.throttle()
-                        retry_after = AsyncRequestBatcher._parse_retry_after(resp)
-                        delay = retry_after if retry_after is not None else min(
-                            backoff_base * (2 ** attempt), max_backoff
-                        )
-                        logger.warning(f"HTTP {resp.status} (check) {exchange}; waiting {delay:.1f}s")
-                        await asyncio.sleep(delay)
-                        continue
-                    if resp.status != 200:
-                        logger.warning(f"API status {resp.status}, retry {attempt+1}/3")
-                        await asyncio.sleep(min(backoff_base * (2 ** attempt), max_backoff))
-                        continue
-                    raw = await resp.read()
-                    rate_limiter.recover()
-                    return len(ExchangeFormatter.parse_response(raw, exchange)) > 0
-            except Exception as e:
-                logger.warning(f"Data check failed, attempt {attempt+1}/3: {e}")
-                await asyncio.sleep(min(backoff_base * (2 ** attempt), max_backoff))
-        return False
+    @staticmethod
+    def _window_params(exchange: str, base_params: dict, first_ms: int, last_ms: int, candle_ms: int) -> dict:
+        """
+        Params requesting the candles whose OPEN time lies in [first_ms, last_ms].
+          - Start is moved 1ms earlier and end to the candle's last ms, which is correct whether the exchange
+            treats its bounds as inclusive or exclusive.
+          - The count is TIGHT (some exchanges always return `limit` candles whatever the start), +1 in case
+            the still-open candle is included.
+        """
+        start_key, end_key, limit_key = _EXCHANGE_WINDOW_KEYS[exchange]
+        unit = 1000 if _EXCHANGE_TS_FORMAT.get(exchange) == "seconds" else 1
+        params = dict(base_params)
+        if start_key: params[start_key] = str(max(0, first_ms - 1) // unit)
+        if end_key:   params[end_key]   = str((last_ms + candle_ms - 1) // unit)
+        if limit_key: params[limit_key] = min(_EXCHANGE_MAX_LIMIT[exchange], (last_ms - first_ms) // candle_ms + 2)
+        return params
 
     # ── Fetch + queue ──────────────────────────────────────────────────────────
 
     async def fetch_symbol_data(
         self, market_category: str, symbol_category: str,
         symbol: str, timeframe: str, exchange: str,
-        start_ts: Optional[int] = None,
+        start_ts: Optional[int] = None, tail_only: bool = False,
     ) -> bool:
-        """Orchestrate fetch + flush + record cho 1 (symbol, timeframe) — async, 1 loop chung."""
+        """
+        Orchestrate fetch + flush + record for one (symbol, timeframe) — async, one shared loop.
+        tail_only (daemon passes): fetch only the TAIL (newest stored candle, end] from the in-memory cache,
+        with no probing query, and without asking again on every pass for early history the exchange does not
+        have (start_date before the listing date). The full pass at start-up covers the head and any gaps.
+        A TF with no stored candle yet takes the full path.
+        """
         end_ts = self._calculate_time_range(timeframe)
         queue_key = (market_category, symbol_category, symbol, timeframe)
+        last_ts = self.cache_manager.last_timestamp(symbol, timeframe) if tail_only else 0
 
-        if _SCAN_MODE_ACTIVE:
+        if last_ts > 0:
+            if last_ts >= end_ts:
+                return True
+            success = await self._fetch_and_queue_data(
+                market_category, symbol_category, symbol,
+                timeframe, exchange, start_ts, end_ts,
+                fetch_intervals=np.array([[last_ts + 1, end_ts]], dtype=np.int64),
+            )
+            await self._to_io(self._flush_keys, [queue_key])
+        elif start_ts is None:
+            logger.warning(f"{symbol} ({timeframe}): start of history is still unknown; cannot fetch yet")
+            return False
+        elif _SCAN_MODE_ACTIVE:
             # Phase 1 loop: scan the dimension -> fetch missing candles -> flush until complete.
             success = await self._fetch_until_complete(
                 market_category, symbol_category, symbol,
@@ -823,19 +874,10 @@ class DataFetcher:
             logger.info(f"No fetch needed for {symbol} ({timeframe}); already up to date")
             return True
 
-        # Variants — _VARIANT_LOOKUP O(1)
-        all_variants = list(_VARIANT_LOOKUP.get(symbol.upper(), []))
-        cache_key = f"{exchange}_{symbol}"
-        cached_sym = ExchangeURLBuilder._successful_symbols.get(cache_key)
-        if cached_sym:
-            if cached_sym in all_variants:
-                all_variants.remove(cached_sym)
-            all_variants.insert(0, cached_sym)
-
         queue_key = (market_category, symbol_category, symbol, timeframe)
         config_start_ts = self.timestamp_scanner.calc_tf._calculate_start_ts()
 
-        # Adjust the first interval if start_ts (from binary search) is earlier.
+        # Adjust the first interval if start_ts (first available candle) is earlier.
         # fetch_intervals is an ndarray (N,2) int64.
         adjusted_intervals = fetch_intervals
         if start_ts is not None and len(adjusted_intervals) > 0:
@@ -846,106 +888,142 @@ class DataFetcher:
                 adjusted_intervals = adjusted_intervals.copy()
                 adjusted_intervals[0, 0] = start_ts
 
-        for variant in all_variants:
+        # Move on to another variant only when this one is NOT the right ticker. If a confirmed ticker is merely
+        # late or unreachable, stop: trying the next one could store candles of a DIFFERENT market.
+        self.rejected.discard((symbol, timeframe))
+        confirmed = ExchangeURLBuilder._successful_symbols.get(f"{exchange}_{symbol}")
+        outcomes: List[int] = []
+        for variant in self._variants_for(exchange, symbol, timeframe):
             logger.info(f"Trying variant {variant} for {symbol} on {exchange}")
-            success = await self._fetch_intervals_async(
+            outcome = await self._fetch_intervals_async(
                 exchange, variant, timeframe, adjusted_intervals, queue_key, symbol,
             )
-            if success:
+            if outcome == _GOT_NEW:
                 ExchangeURLBuilder.update_successful_symbol(exchange, symbol, variant)
                 size = self.tensor_buffer.buffer_sizes.get(queue_key, 0)
                 logger.info(f"Fetched {size} candles for {symbol} ({timeframe}); waiting to flush")
                 return True
+            if outcome == _NO_NEW:                    # Right ticker, the new candle is just not final yet: no error.
+                logger.info(f"{symbol} ({timeframe}): {exchange} has no new candle yet; nothing written")
+                return True
+            outcomes.append(outcome)
+            if variant == confirmed and outcome != _REJECTED:
+                break
 
-        logger.error(f"All {len(all_variants)} variants failed for {symbol}")
+        if outcomes and all(o == _REJECTED for o in outcomes):
+            self.rejected.add((symbol, timeframe))
+            logger.warning(f"{exchange} does not serve {symbol} ({timeframe}); enable the custom {timeframe} to build it instead")
+            return False
+        logger.error(f"All {len(outcomes)} variants failed for {symbol} ({timeframe})")
         return False
 
     async def _fetch_intervals_async(
         self, exchange: str, variant: str, timeframe: str,
         fetch_intervals: np.ndarray, queue_key: tuple, symbol: str,
-    ) -> bool:
-        """Build request_batch + await fetch_batch qua session/semaphore/pacer CHUNG."""
+    ) -> int:
+        """
+        Request the missing candles, then FILTER the answer here. Exchanges read start/end/limit differently
+        (ignore start, ignore end, inclusive or exclusive bounds, newest first, open candle included...), so
+        nothing relies on them doing it right: ask for a tight count, keep only CLOSED candles inside the
+        needed range. Returns _GOT_NEW / _NO_NEW / _NOTHING / _REJECTED.
+        """
         try:
-            exchange_config = EXCHANGE_CONFIGS.get(exchange, {})
-            if not exchange_config:
+            if not EXCHANGE_CONFIGS.get(exchange):
                 logger.error(f"No config found for exchange {exchange}")
-                return False
+                return _NOTHING
 
-            request_limit = (
-                exchange_config.get("format", {}).get("params", {})
-                .get("limit", {}).get("value", 1000)
-            )
-            tf_minutes = TIMEFRAMES.get(timeframe, {}).get("minutes", 60)
-            interval_ms = request_limit * tf_minutes * 60 * 1000
+            candle_ms = TIMEFRAMES.get(timeframe, {}).get("minutes", 60) * 60_000
+            max_limit = _EXCHANGE_MAX_LIMIT[exchange]
 
-            # Build the URL and base params once; only start/end change per chunk.
+            # Snap each interval to candle OPEN times: (max+1, end) -> [max, end]. The already stored `max` is
+            # fetched again on purpose: if the exchange revised it, it heals; if identical, the writer skips it.
+            firsts = fetch_intervals[:, 0] // candle_ms * candle_ms
+            lasts  = fetch_intervals[:, 1] // candle_ms * candle_ms
+
+            # Build the URL and base params once; only start/end/limit change per chunk.
             url, base_params = ExchangeURLBuilder.get_request_params(
                 exchange=exchange, symbol=variant, timeframe=timeframe,
-                start_ts=int(fetch_intervals[0][0]), end_ts=int(fetch_intervals[0][1]),
-                limit=request_limit,
+                start_ts=int(firsts[0]), end_ts=int(lasts[0]), limit=max_limit,
             )
             if not url:
                 logger.warning(f"Could not build a URL for variant {variant}")
-                return False
+                return _NOTHING
 
-            ts_format = _EXCHANGE_TS_FORMAT.get(exchange, "milliseconds")
-            params_cfg = EXCHANGE_CONFIGS.get(exchange, {}).get("format", {}).get("params", {})
-            start_key = next((k for k, v in params_cfg.items() if v.get("value") == "{start}"), None)
-            end_key = next((k for k, v in params_cfg.items() if v.get("value") == "{end}"), None)
-
-            # Build the request batch — chunk each interval and update only start/end.
-            request_batch: List[Tuple[str, dict, dict]] = []
-            for row in fetch_intervals:
-                interval_start_ts = int(row[0])
-                interval_end_ts = int(row[1])
-                current_start_ts = interval_start_ts
-                while current_start_ts <= interval_end_ts:
-                    current_end_ts = min(current_start_ts + interval_ms, interval_end_ts)
-                    params = dict(base_params)
-                    adj_s = current_start_ts // 1000 if ts_format == "seconds" else current_start_ts
-                    adj_e = current_end_ts // 1000 if ts_format == "seconds" else current_end_ts
-                    if start_key: params[start_key] = str(adj_s)
-                    if end_key:   params[end_key] = str(adj_e)
-                    request_batch.append((url, params, {
-                        'exchange': exchange,
-                        'variant': variant,
-                        'timeframe': timeframe,
-                        'start_ts': current_start_ts,
-                        'end_ts': current_end_ts,
-                        'symbol': symbol,
-                    }))
-                    current_start_ts += interval_ms
-
+            # Split into pages, NEWEST interval first: old history that fails must not hold back new candles.
+            page_ms = max_limit * candle_ms
+            runs = [
+                (range(first, last + 1, page_ms), last)
+                for first, last in zip(firsts.tolist()[::-1], lasts.tolist()[::-1])
+            ]
+            request_batch: List[Tuple[str, dict, dict]] = [
+                (url, self._window_params(exchange, base_params, page, min(page + page_ms - candle_ms, last), candle_ms),
+                 {'exchange': exchange, 'open': page})
+                for pages, last in runs for page in pages
+            ]
             if not request_batch:
-                return False
+                return _NOTHING
 
             logger.info(f"Prepared {len(request_batch)} requests for {symbol}")
 
-            # Session + semaphore + pacer GLOBAL per-exchange — 1 event loop chung,
+            # Session + semaphore + pacer are GLOBAL per exchange on the one shared event loop.
             # Do NOT create a separate loop/session (prevents DNS storms and reuses connections).
             session, semaphore, pacer = await self._get_http(exchange)
-            all_candles = await self.async_batcher.fetch_batch(
-                request_batch, session, semaphore, pacer
-            )
+            fetched = iter(await self.async_batcher.fetch_batch(request_batch, session, semaphore, pacer))
 
-            if len(all_candles) == 0:
+            # Never store past a page that failed. The daemon resumes after the newest stored candle and cache mode
+            # only looks at both ends of the series, so a hole in between would stay forever, without any error:
+            #   - NEWER than the stored candles: keep the part that connects to them, the next pass continues there.
+            #   - OLDER (an earlier start_date, a gap): store the interval only once it is complete. Cut short, the
+            #     source would begin inside a slot, and the custom candle there would be built from part of its
+            #     source and never be rebuilt.
+            newest = self.cache_manager.last_timestamp(symbol, timeframe)
+            kept: List[np.ndarray] = []
+            for pages, _ in runs:
+                got = list(takewhile(lambda page: page is not None, [next(fetched) for _ in pages]))
+                if len(got) == len(pages) or pages.start >= newest:
+                    kept += got
+            if len(kept) < len(request_batch):
+                logger.warning(
+                    f"{symbol} ({timeframe}): some pages failed, storing {len(kept)} of {len(request_batch)}; new candles "
+                    f"continue with the next pass, older history or gaps are fetched again at the next start"
+                )
+            candles = np.concatenate(kept) if kept else _EMPTY_CANDLES
+
+            if len(candles) == 0:
                 logger.warning(f"No candles received from {len(request_batch)} requests for {symbol}")
-                return False
+                return _NOTHING
 
-            logger.info(f"Received {len(all_candles)} candles from {len(request_batch)} requests")
-            self.tensor_buffer.add_candles(queue_key, all_candles)
-            return True
+            in_intervals = self.timestamp_scanner.calc_tf._in_intervals
+            ts = candles[:, 0].astype(np.int64)
+            wanted = in_intervals(ts, firsts, lasts)
+            if not wanted.any():                      # Only candles outside the range (delisted or wrong ticker...).
+                logger.warning(f"{exchange} {variant} ({timeframe}): none of the {len(candles)} candles returned is in range")
+                return _NOTHING
+            if not in_intervals(ts, fetch_intervals[:, 0], fetch_intervals[:, 1]).any():
+                return _NO_NEW                        # Only the overlapping candle that is already stored.
+            if not wanted.all():
+                candles = candles[wanted]
 
+            logger.info(f"Received {len(candles)} candles from {len(request_batch)} requests")
+            self.tensor_buffer.add_candles(queue_key, candles)
+            return _GOT_NEW
+
+        except RequestRejected as e:
+            logger.info(f"{exchange} rejected {variant} ({timeframe}): {e}")
+            return _REJECTED
+        except ConnectionError as e:                  # Not even the probe got through; already logged per attempt.
+            logger.warning(f"{variant} ({timeframe}): {e}")
+            return _NOTHING
         except Exception as e:
             logger.error(f"_fetch_intervals_async failed: {e}")
-            return False
+            return _NOTHING
 
-    # ── Orchestrators Phase 1 — 1 EVENT LOOP CHUNG, fetch theo SYMBOL ───────────
+    # ── Phase 1 orchestrators — one shared event loop, fetch by symbol ─────────
 
     def precompute_earliest(self) -> None:
         """
         Synchronous pre-pass to find the earliest data start for every active symbol — only when fetch_all is enabled.
-        Runs BEFORE asyncio.run(), so binary search remains unchanged (sequential per symbol, no deadlock);
+        Runs BEFORE asyncio.run(), sequentially per symbol on its own loop (no deadlock);
         results are stored in symbol_data_start_cache for run_phase1.
         """
         if not _FETCH_ALL_ACTIVE:
@@ -1029,15 +1107,16 @@ class DataFetcher:
         finally:
             await self._teardown_phase1()
 
-    async def _fetch_pass(self) -> None:
+    async def _fetch_pass(self, due: Optional[Dict[str, List[str]]] = None) -> None:
         """
-        Fetch all active symbol × TF pairs in one pass on the shared loop (_setup_phase1 is already complete).
-        Iterate by SYMBOL; for each symbol, asyncio.gather runs every active TF IN PARALLEL
+        One fetch pass over symbol × TF pairs on the shared loop (_setup_phase1 is already complete).
+        Iterate by SYMBOL; for each symbol, asyncio.gather runs its TFs IN PARALLEL
         (session/semaphore/pacer GLOBAL per exchange). Each TF flushes its own key.
-        Continuous mode repeats this each cycle; one-shot calls it once through run_phase1.
+
+        due=None => every active TF (one-shot run_phase1, daemon start-up).
+        due={symbol: [tf, ...]} => ONLY the TFs whose candle just closed, tail only (see continuous_fetch).
         """
-        active_tfs = self._active_tfs
-        if not active_tfs:
+        if not self._active_tfs:
             return
 
         for market_category, market_data in SYMBOLS_CONFIG["market"].items():
@@ -1050,6 +1129,10 @@ class DataFetcher:
                     if not symbol_info.get("active", False):
                         continue
 
+                    active_tfs = self._active_tfs if due is None else due.get(symbol_pair)
+                    if not active_tfs:
+                        continue
+
                     # P3.13: isolate failures — one symbol error must NOT crash the entire run.
                     try:
                         exchange = self._find_suitable_exchange(symbol_pair)
@@ -1059,7 +1142,7 @@ class DataFetcher:
 
                         if _FETCH_ALL_ACTIVE:
                             start_ts = self.symbol_data_start_cache.get(f"{exchange}_{symbol_pair}")
-                            if start_ts is None:
+                            if start_ts is None and due is None:
                                 logger.warning(f"No earliest timestamp found for {symbol_pair}; skipping")
                                 continue
                         else:
@@ -1075,7 +1158,7 @@ class DataFetcher:
                             *[
                                 self.fetch_symbol_data(
                                     market_category, symbol_category, symbol_pair,
-                                    tf_name, exchange, start_ts,
+                                    tf_name, exchange, start_ts, tail_only=due is not None,
                                 )
                                 for tf_name in active_tfs
                             ],
@@ -1086,7 +1169,7 @@ class DataFetcher:
                                 logger.error(f"{symbol_pair} ({tf_name}): {res}")
                             else:
                                 logger.info(f"{symbol_pair} ({tf_name})")
-                            logger.info(f"Completed symbol {symbol_pair}")
+                        logger.info(f"Completed symbol {symbol_pair}")
                     except Exception as e:
                         logger.error(f"Symbol {symbol_pair} failed; skipping without crashing the run: {e}")
                     finally:
@@ -1450,7 +1533,7 @@ class DataFetcher:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Logging non-blocking — QueueHandler → 1 QueueListener thread (C-core picologging)
+# Logging non-blocking — _QueueSink → 1 QueueListener thread (C-core picologging)
 # ══════════════════════════════════════════════════════════════════════════════
 
 # Route every module logger through a queue (thread-safe, immediate) to one listener
@@ -1461,9 +1544,26 @@ _LOG_NAMES = (
 )
 
 
+class _QueueSink:
+    """
+    Minimal handler that DELIBERATELY does not inherit picologging.Handler. picologging's C++ core takes a
+    mutex around EVERY Handler subclass (QueueHandler included, even with handle() overridden) and does not
+    release the GIL while waiting for it, so two threads logging at the same time can freeze the whole
+    process: no output, no error, SIGTERM ignored. SimpleQueue.put is already thread-safe; no lock is needed.
+    """
+    level = 0
+
+    def __init__(self, log_queue: queue.SimpleQueue):
+        self._put = log_queue.put
+
+    def handle(self, record) -> None:
+        record.message = record.getMessage()
+        self._put(record)
+
+
 def _setup_nonblocking_logging() -> QueueListener:
     """
-    Route all module loggers through QueueHandler (C extension) to one QueueListener thread.
+    Route all module loggers through _QueueSink to one QueueListener thread.
     queue.SimpleQueue uses the C `_queue` implementation, is thread-safe, and avoids Python-level locks;
     it carries only log records (text) and NEVER touches candle arrays or zero-copy data. Prevents
     multithreaded picologging deadlocks (workers only put; one listener writes to stdout). Terminal only, no file.
@@ -1478,7 +1578,7 @@ def _setup_nonblocking_logging() -> QueueListener:
 
     listener = QueueListener(log_queue, stream, respect_handler_level=True)
 
-    qh = QueueHandler(log_queue)
+    qh = _QueueSink(log_queue)
     for name in _LOG_NAMES:
         lg = logging.getLogger(name)
         for h in list(lg.handlers):      # Remove old StreamHandlers (direct multi-threaded emission).

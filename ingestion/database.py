@@ -41,6 +41,20 @@ _FETCH_ALL_ACTIVE  = HISTORICAL_DATA_CONFIG["fetch_all"]["active"]["value"]
 # Pre-compute once to avoid repeating the ternary in _apply_write_rate and _log_write_mode.
 _WRITE_RATE        = _WR_FETCH_ALL if _FETCH_ALL_ACTIVE else _WR_DEFAULT
 
+_OHLCV_ATTRS = ('open', 'high', 'low', 'close', 'volume')   # Same order as columns 1..5 of a candle array.
+
+# TIERED consolidation (the LSM-tree idea): merge only fragments of SIMILAR size. TileDB's default merges
+# ALL of them into one, so storing a single new candle rewrites the whole array. Tiered, the bulk of the
+# history stays untouched and only the small new pieces are merged with each other.
+# Never skip consolidation instead: the per-read leak of libtiledb grows with the fragment count.
+_CONSOLIDATE_TIERED = {
+    "sm.consolidation.steps":           "20",
+    "sm.consolidation.step_min_frags":  "2",
+    "sm.consolidation.step_max_frags":  "16",
+    "sm.consolidation.step_size_ratio": "0.1",       # A small fragment joins a big one once it is >= 1/10 of it.
+    "sm.consolidation.buffer_size":     "1000000",   # The 50MB default spends ~1s on allocation alone.
+}
+
 
 class DatabaseManager:
     """Writer layer: creates the TileDB group/array tree and batch-writes OHLCV.
@@ -73,6 +87,8 @@ class DatabaseManager:
             "sm.io_concurrency_level": "8"
         })
         self.ctx = tiledb.Ctx(config)
+        self._tiered_config = self.ctx.config()
+        self._tiered_config.update(_CONSOLIDATE_TIERED)
 
     def _get_array_lock(self, array_path: str) -> threading.Lock:
         """Get or create a lock for one array_path (P3.15) to prevent concurrent writes to the same array."""
@@ -209,7 +225,7 @@ class DatabaseManager:
         actual_rate = n_candles / total_duration
         logger.info(
             f"BATCH WRITE: {n_candles} candles for {symbol} ({timeframe_name}) "
-            f"trong {total_duration:.3f}s "
+            f"in {total_duration:.3f}s "
             f"(TileDB: {write_speed:.0f} c/s, limited to: {actual_rate:.0f} c/s)"
         )
 
@@ -263,12 +279,36 @@ class DatabaseManager:
             write_speed = n / write_duration if write_duration > 0 else 0
             logger.info(
                 f"Batch write: {n} candles for {symbol} ({timeframe_name}) "
-                f"trong {write_duration:.3f}s ({write_speed:.0f} candles/s)"
+                f"in {write_duration:.3f}s ({write_speed:.0f} candles/s)"
             )
         else:
             self._apply_write_rate(n, write_duration, symbol, timeframe_name)
 
         return n
+
+    def _drop_unchanged(
+        self, array_path: str, timeframe_minutes: int, candle_array: np.ndarray, timestamps_ms: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Keep only the candles worth writing: new ones, or ones whose values DIFFER from what is stored.
+
+        TileDB keeps an overwritten cell forever (consolidation does not reclaim it), so rewriting an identical
+        candle is permanent garbage on disk. Filtering here covers EVERY caller (daemon, one-shot, scan,
+        aggregation) and EVERY exchange, including those that always return more than was asked for.
+        One query over the batch's own range; nothing stored there (plain append) => no copy.
+        """
+        first, last = int(timestamps_ms.min()), int(timestamps_ms.max())
+        with tiledb.open(array_path, mode='r', ctx=self.ctx) as array:
+            stored = array.query(dims=['timestamp'], attrs=list(_OHLCV_ATTRS))[timeframe_minutes, first:last + 1]
+        stored_ts = stored['timestamp']
+        if len(stored_ts) == 0:
+            return candle_array, timestamps_ms
+
+        at = np.searchsorted(stored_ts, timestamps_ms).clip(max=len(stored_ts) - 1)
+        same = stored_ts[at] == timestamps_ms
+        for col, attr in enumerate(_OHLCV_ATTRS, 1):
+            same &= candle_array[:, col] == stored[attr][at]
+        return (candle_array[~same], timestamps_ms[~same]) if same.any() else (candle_array, timestamps_ms)
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -280,7 +320,8 @@ class DatabaseManager:
             candle_array: ``(N, 6)`` float64 ``[timestamp, open, high, low, close, volume]``.
 
         Returns:
-            Number of candles written (0 for an empty batch).
+            Number of candles WRITTEN: 0 for an empty batch, and candles already stored with the same
+            values are not written again (see ``_drop_unchanged``).
         """
         try:
             if len(candle_array) == 0:
@@ -289,11 +330,15 @@ class DatabaseManager:
             array_path = build_array_path(market_category, symbol_category, symbol)
 
             # E2: call object_type() once per array, then cache the result; avoid a syscall on every write.
+            # Re-check under the array lock: two TFs of a new symbol may arrive at the same time, and only
+            # one of them may create the array.
             if array_path not in self._existing_arrays:
-                if tiledb.object_type(array_path, ctx=self.ctx) != "array":
-                    logger.warning(f"Array {array_path} does not exist; creating it...")
-                    self.create_symbol_array(array_path)
-                self._existing_arrays.add(array_path)
+                with self._get_array_lock(array_path):
+                    if array_path not in self._existing_arrays:
+                        if tiledb.object_type(array_path, ctx=self.ctx) != "array":
+                            logger.warning(f"Array {array_path} does not exist; creating it...")
+                            self.create_symbol_array(array_path)
+                        self._existing_arrays.add(array_path)
 
             timeframe_minutes = self.calc_tf._get_timeframe_minutes(timeframe_name)
             if timeframe_minutes == 0:
@@ -310,6 +355,13 @@ class DatabaseManager:
                 )
                 candle_array  = candle_array[unique_indices]
                 timestamps_ms = timestamps_ms[unique_indices]   # Slice; do not recompute.
+
+            candle_array, timestamps_ms = self._drop_unchanged(
+                array_path, timeframe_minutes, candle_array, timestamps_ms
+            )
+            if len(candle_array) == 0:
+                logger.info(f"{symbol} ({timeframe_name}): identical to the stored candles; nothing written")
+                return 0
 
             self._log_write_mode()
             return self._write_single(
@@ -338,7 +390,8 @@ class DatabaseManager:
         if not _MW_ACTIVE:
             # Sequential.
             for market_cat, sym_cat, symbol, tf_name, arr in tasks:
-                results[symbol] = self.batch_insert_data(market_cat, sym_cat, symbol, tf_name, arr)
+                n = self.batch_insert_data(market_cat, sym_cat, symbol, tf_name, arr)
+                results[symbol] = results.get(symbol, 0) + n
             return results
 
         # Parallel — REUSE the pool (see _get_write_executor).
@@ -360,7 +413,7 @@ class DatabaseManager:
                     failure = exc
                     break
                 symbol, n = fut.result()
-                results[symbol] = n
+                results[symbol] = results.get(symbol, 0) + n   # One symbol may flush several TFs at once.
         finally:
             # The pool stays alive, so explicitly join to preserve the previous behavior: no write task
             # continues running in the background after this method returns or raises.
@@ -447,9 +500,9 @@ class DatabaseManager:
             return _EMPTY
 
     def consolidate_array(self, array_path: str) -> None:
-        """Consolidate and vacuum a TileDB array to merge fragments."""
+        """Consolidate (TIERED, see _CONSOLIDATE_TIERED) and vacuum a TileDB array to merge fragments."""
         try:
-            # tiledb.object_type thay os.path.exists
+            # tiledb.object_type instead of os.path.exists.
             if tiledb.object_type(array_path, ctx=self.ctx) != "array":
                 logger.warning(f"Array {array_path} does not exist; skipping consolidation")
                 return
@@ -457,12 +510,11 @@ class DatabaseManager:
             logger.info(f"Starting consolidation of {array_path}...")
             start_time = time.perf_counter()
 
-            # Reuse self.ctx instead of creating a new Config.
             # write_lock (flock EX): vacuum DELETES physical fragments, so block readers (get_data or other
             # processes) while it runs. Existing readers finish first; new readers wait, preventing the
             # cross-process vacuum/read race.
             with write_lock(array_path):
-                tiledb.consolidate(array_path, config=self.ctx.config(), ctx=self.ctx)
+                tiledb.consolidate(array_path, config=self._tiered_config, ctx=self.ctx)
                 tiledb.vacuum(array_path, ctx=self.ctx)
 
             logger.info(

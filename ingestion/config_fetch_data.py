@@ -169,19 +169,20 @@ DATABASE_STRUCTURE = _build_db_structure(SYMBOLS_CONFIG)
 # QUERY CONFIG has MOVED to get_data/config/config_query.py (the query/training layer).
 
 # ─────────────────────────────────────────────
-# CONTINUOUS FETCH MODE
+# CONTINUOUS FETCH MODE (daemon driven by candle closes, not by a polling interval)
 # Flatten {"<key>": {"value": x}} -> {"<key>": x} for direct use.
+# A missing key (older config) falls back to its default without raising an error.
 # ─────────────────────────────────────────────
+_FETCH_MODE_DEFAULTS = {
+    # Back-off ceiling while an exchange is late or unreachable (2, 4, 8... seconds up to this).
+    "retry_max_seconds": 60,
+    # RSS ceiling (MB) — when exceeded, continuous_fetch re-execs right after a fetch pass. 0 = disabled.
+    # Needed because libtiledb 0.36.1 leaks ~15KB per sparse read, which cannot be fixed in-process.
+    "rss_restart_mb": 1536,
+}
+
 def _load_fetch_mode() -> dict:
     raw = _load_json('continuous_fetch_mode.json')["fetch_mode"]
-    cfg = {
-        k: raw[k]["value"]
-        for k in ("continuous", "fetch_interval", "sleep_interval", "continuous_sleep_interval")
-    }
-    # RSS ceiling (MB) — when exceeded, continuous_fetch re-execs at a cycle boundary.
-    # Needed because libtiledb 0.36.1 leaks ~15KB per sparse read, which cannot be fixed in-process.
-    # 0 = disabled. If the key is missing (older config), default to 1536MB without raising an error.
-    cfg["rss_restart_mb"] = raw.get("rss_restart_mb", {}).get("value", 1536)
-    return cfg
+    return {k: raw.get(k, {}).get("value", d) for k, d in _FETCH_MODE_DEFAULTS.items()}
 
 FETCH_MODE_CONFIG = _load_fetch_mode()

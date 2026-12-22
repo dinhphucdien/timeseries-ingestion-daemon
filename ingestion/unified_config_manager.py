@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 # ============================ Constants ============================
 ROLE_META = Qt.UserRole + 1          # Attach metadata (node dict / path) to the item.
 TF_KEY_RE = re.compile(r'^\d+[mhdwM]$')
+DEFAULT_SETTLE_SECONDS = 5           # Matches exchange_utils._DEFAULT_SETTLE_SECONDS (exchange without its own value).
 
 CONFIG_FILES = {
     'exchange':   'exchange_configs.json',
@@ -358,11 +359,11 @@ class UnifiedConfigManager(QMainWindow):
         lay.addWidget(splitter)
 
         self.exchange_model = QStandardItemModel()
-        self.exchange_model.setHorizontalHeaderLabels(["Exchange", "Active", "Rate Limit"])
+        self.exchange_model.setHorizontalHeaderLabels(["Exchange", "Active", "Rate Limit", "Settle (s)"])
         self.exchange_view = QTableView()
         self.exchange_view.setModel(self.exchange_model)
         self.exchange_view.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.exchange_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.exchange_view.setEditTriggers(QAbstractItemView.DoubleClicked)   # Only the Settle column is editable.
         self.exchange_view.verticalHeader().setVisible(False)
         self.exchange_view.horizontalHeader().setStretchLastSection(True)
         self.exchange_view.setAlternatingRowColors(True)
@@ -394,12 +395,15 @@ class UnifiedConfigManager(QMainWindow):
         self.exchange_detail.setPlainText(json.dumps(cfg, indent=4, ensure_ascii=False))
 
     def _on_exchange_item_changed(self, item):
-        if self._guard or item.column() != 1:
+        if self._guard or item.column() not in (1, 3):
             return
         name_item = self.exchange_model.item(item.row(), 0)
         name = name_item.text()
         cfg = self.exchange_data.get('exchange_configs', {}).get(name)
         if cfg is None:
+            return
+        if item.column() == 3:
+            self._set_settle(name, cfg, item)
             return
         checked = item.checkState() == Qt.Checked
         cfg['active'] = checked
@@ -407,6 +411,21 @@ class UnifiedConfigManager(QMainWindow):
         self._paint_bool_item(item, checked)
         self._guard = False
         self.status(f"Exchange {name} {'enabled' if checked else 'disabled'}")
+
+    def _set_settle(self, name, cfg, item):
+        """Seconds this exchange needs after a close to serve the final candle (differs per exchange); must be >= 0."""
+        try:
+            value = float(item.text())
+            if not 0 <= value <= 3600:
+                raise ValueError
+        except ValueError:
+            self.status(f"Settle time of {name} must be a number of seconds between 0 and 3600")
+        else:
+            cfg['settle_seconds'] = int(value) if value.is_integer() else value
+            self.status(f"Updated {name}: settle time {cfg['settle_seconds']}s")
+        self._guard = True
+        item.setText(str(cfg.get('settle_seconds', DEFAULT_SETTLE_SECONDS)))
+        self._guard = False
 
     def refresh_exchange(self):
         self._guard = True
@@ -422,7 +441,8 @@ class UnifiedConfigManager(QMainWindow):
             self._paint_bool_item(active_item, checked)
             rate_item = QStandardItem(str(cfg.get('rate_limit', 'N/A')))
             rate_item.setEditable(False)
-            self.exchange_model.appendRow([name_item, active_item, rate_item])
+            settle_item = QStandardItem(str(cfg.get('settle_seconds', DEFAULT_SETTLE_SECONDS)))
+            self.exchange_model.appendRow([name_item, active_item, rate_item, settle_item])
         self.exchange_view.resizeColumnsToContents()
         self._guard = False
 
@@ -957,19 +977,16 @@ class UnifiedConfigManager(QMainWindow):
         w = QWidget()
         outer = QVBoxLayout(w)
 
-        # --- Group 1: Configuration (preserve existing behavior) ---
+        # --- Group 1: Daemon configuration (woken by candle closes, no polling interval) ---
         box = QGroupBox("Configuration (continuous_fetch_mode.json)")
         form = QFormLayout(box)
-        self.cont_continuous = QCheckBox("Enable continuous mode")
-        self.cont_continuous.toggled.connect(
-            lambda v: self._set_continuous('continuous', bool(v)))
-        form.addRow("continuous:", self.cont_continuous)
-        self.cont_fetch_interval = self._cont_spin('fetch_interval')
-        form.addRow("fetch_interval (s):", self.cont_fetch_interval)
-        self.cont_sleep_interval = self._cont_spin('sleep_interval')
-        form.addRow("sleep_interval (s):", self.cont_sleep_interval)
-        self.cont_continuous_sleep = self._cont_spin('continuous_sleep_interval')
-        form.addRow("continuous_sleep_interval (s):", self.cont_continuous_sleep)
+        self.cont_spins = {}
+        for name, label in (
+            ('retry_max_seconds', "Longest retry back-off (s):"),
+            ('rss_restart_mb', "RSS ceiling that restarts the daemon (MB, 0 = off):"),
+        ):
+            self.cont_spins[name] = self._cont_spin(name)
+            form.addRow(label, self.cont_spins[name])
         outer.addWidget(box)
 
         # --- Group 2: continuous_fetch.py process controls ---
@@ -1162,10 +1179,8 @@ class UnifiedConfigManager(QMainWindow):
     def refresh_continuous(self):
         self._guard = True
         fm = self.continuous_data.get('fetch_mode', {}) or {}
-        self.cont_continuous.setChecked(bool(fm.get('continuous', {}).get('value', False)))
-        self.cont_fetch_interval.setValue(int(fm.get('fetch_interval', {}).get('value', 0)))
-        self.cont_sleep_interval.setValue(int(fm.get('sleep_interval', {}).get('value', 0)))
-        self.cont_continuous_sleep.setValue(int(fm.get('continuous_sleep_interval', {}).get('value', 0)))
+        for name, spin in self.cont_spins.items():
+            spin.setValue(int(fm.get(name, {}).get('value', 0)))
         self._guard = False
 
     # =================== Load / Save ===================

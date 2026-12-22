@@ -72,13 +72,19 @@ def test_loaded_configs_expose_the_keys_the_pipeline_reads():
     assert {"start_date", "fetch_all", "multi_fetch", "multi_write", "write_rate"} <= set(
         cfg.HISTORICAL_DATA_CONFIG
     )
-    assert {"continuous", "fetch_interval", "sleep_interval", "rss_restart_mb"} <= set(
-        cfg.FETCH_MODE_CONFIG
-    )
+    assert {"retry_max_seconds", "rss_restart_mb"} <= set(cfg.FETCH_MODE_CONFIG)
     assert cfg.SYMBOLS_CONFIG["market"], "at least one market must be configured"
 
     for name, tf in cfg.TIMEFRAMES.items():
         assert tf["minutes"] > 0, f"timeframe {name} has no duration"
+
+
+def test_daemon_config_from_an_older_file_falls_back_to_defaults(monkeypatch):
+    """The daemon used to poll on an interval. A file still carrying those keys, and
+    missing the current ones, must load with defaults instead of refusing to start."""
+    old_file = {"fetch_mode": {"sleep_interval": {"name": "sleep_interval", "value": 30}}}
+    monkeypatch.setattr(cfg, "_load_json", lambda name: old_file)
+    assert cfg._load_fetch_mode() == cfg._FETCH_MODE_DEFAULTS
 
 
 def test_every_exchange_declares_what_the_fetcher_needs():

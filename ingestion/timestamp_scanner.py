@@ -1,4 +1,5 @@
 from __future__ import annotations
+from datetime import datetime, timezone
 import tiledb
 import numpy as np
 import picologging as logging
@@ -175,12 +176,18 @@ class TimestampScanner:
 
         # ── 2. Generate expected values using Calculate_Tf_And_CustomTF's existing logic.
         #       filter_intervals=None => include all slots in [start_ts, end_ts].
+        # Let the generator decide which slots have closed by NOW, then keep those starting in [start_ts, end_ts].
+        # Passing end_ts to it instead would drop the newest slot whenever end_ts is a candle's OPEN time, which it
+        # is for a custom TF sharing its name with a regular one (3h, 8h). The lower bound matters above 1d: that
+        # grid counts from 1 January, and slots older than start_ts have no source and would look missing forever.
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         expected = self.calc_tf._generate_expected_slot_starts(
             target_timeframe = timeframe_name,
             start_ts         = int(start_ts),
-            end_ts           = int(end_ts),
+            end_ts           = now_ms,
             filter_intervals = None,
         )   # np.ndarray (N,) int64
+        expected = expected[(expected >= start_ts) & (expected <= end_ts)]
 
         if len(expected) == 0:
             return _EMPTY_INTERVALS

@@ -42,6 +42,12 @@ _SCAN_MODE_ACTIVE: bool = (
 )
 
 
+def _cache_order(key: str) -> tuple[str, int]:
+    """"BTCUSD_tf240" -> ("BTCUSD", 240): order by symbol, then timeframe NUMERICALLY (not alphabetically)."""
+    symbol, _, minutes = key.rpartition("_tf")
+    return symbol, int(minutes) if minutes.isdigit() else 0
+
+
 class CacheManager:
     def __init__(self, cache_file: str, calc_tf, logger: logging.Logger):
         self.cache_file        = cache_file
@@ -67,13 +73,17 @@ class CacheManager:
             return {}
 
     def _save_cache(self, cache: Dict[str, Dict[str, int]]) -> None:
-        """Save the cache in binary mode by writing bytes directly.
+        """Save the cache, one entry per block, ordered by symbol then ascending timeframe.
 
         np.int64 must be cast to int() before orjson; this is the ONLY required conversion.
+        Written to a temp file, then os.replace (atomic): a kill mid-write leaves the previous file intact.
         """
         try:
-            with open(self.cache_file, 'wb') as f:
-                f.write(orjson.dumps(cache))
+            ordered = {k: cache[k] for k in sorted(cache, key=_cache_order)}
+            tmp = f"{self.cache_file}.tmp"
+            with open(tmp, 'wb') as f:
+                f.write(orjson.dumps(ordered, option=orjson.OPT_INDENT_2 | orjson.OPT_APPEND_NEWLINE))
+            os.replace(tmp, self.cache_file)
             self.logger.debug(f"Updated cache {self.cache_file}")
         except Exception as e:
             self.logger.warning(f"Failed to save cache {self.cache_file}: {str(e)}")
@@ -84,6 +94,11 @@ class CacheManager:
             if self._dirty:
                 self._save_cache(self._cache)
                 self._dirty = False
+
+    def last_timestamp(self, symbol: str, timeframe_name: str) -> int:
+        """Open time of the newest stored candle per the in-memory cache (0 = none yet); no database query."""
+        key = f"{symbol}_tf{self.calc_tf._get_timeframe_minutes(timeframe_name)}"
+        return self._cache.get(key, {}).get('timestamp_max', 0)
 
     # ── TileDB query helpers ────────────────────────────────────────────────────
 
@@ -313,6 +328,10 @@ class CacheManager:
             else:
                 # timestamp_min <= config_start_ts: fetch from after max onward.
                 result = self._build_intervals((int(timestamp_max) + 1, end_ts))
+
+            # max already reached end_ts => (max+1, end_ts) is INVERTED = nothing to fetch. Unfiltered, the
+            # caller would try every variant with zero requests and log a spurious "all variants failed" error.
+            result = result[result[:, 0] <= result[:, 1]]
 
             if len(result) == 0:
                 self.logger.info(f"No intervals to fetch for {cache_key}")

@@ -8,6 +8,7 @@
             "max_concurrency": 20,
             "backoff_429_base": 2.0,
             "max_backoff": 30.0,
+            "settle_seconds": 1,
             "format": {
                 "params": {
                     "symbol": {
@@ -64,6 +65,7 @@
             "max_concurrency": 20,
             "backoff_429_base": 2.0,
             "max_backoff": 30.0,
+            "settle_seconds": 5,
             "timestamp_format": "seconds",
             "timeframe_format": "seconds",
             "format": {

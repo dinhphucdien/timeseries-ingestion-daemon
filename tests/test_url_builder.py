@@ -3,6 +3,9 @@
 Adding an exchange should be a config change, so these tests drive the builder
 purely through what the JSON declares.
 """
+import pytest
+
+import ingestion.api_fetch as api_fetch
 import ingestion.exchange_utils as exchange_utils
 from ingestion.exchange_utils import ExchangeURLBuilder, _VARIANT_LOOKUP
 
@@ -80,13 +83,25 @@ def test_variant_lookup_is_built_from_active_symbols_only():
     assert len(variants) == len(set(variants))
 
 
-def test_unknown_symbol_falls_back_to_the_name_given():
-    assert ExchangeURLBuilder._find_exchange_symbol("bitstamp", "NOSUCHPAIR") == "NOSUCHPAIR"
+@pytest.mark.parametrize("variant", ["BTCUSD", "btcusd", "BTCUSDT"])
+def test_the_variant_is_sent_verbatim(monkeypatch, variant):
+    """The caller walks through the variants, so the builder must not substitute its
+    own favourite: an exchange that only accepts lowercase would never be reached."""
+    monkeypatch.setitem(exchange_utils.EXCHANGE_CONFIGS, "binance",
+                        dict(exchange_utils.EXCHANGE_CONFIGS["binance"], active=True))
+    _, params = ExchangeURLBuilder.get_request_params("binance", variant, "1h", START_MS, END_MS)
+    assert params["symbol"] == variant
 
 
-def test_successful_variant_is_cached_for_reuse():
-    ExchangeURLBuilder.update_successful_symbol("bitstamp", "BTCUSD", "btcusd")
-    try:
-        assert ExchangeURLBuilder._find_exchange_symbol("bitstamp", "BTCUSD") == "btcusd"
-    finally:
-        ExchangeURLBuilder._successful_symbols.pop("bitstamp_BTCUSD", None)
+def test_variants_start_with_the_one_that_worked_and_skip_identical_requests(monkeypatch):
+    """Bitstamp lowercases the ticker inside its URL, so BTCUSD and btcusd are the same
+    request: trying both would double every call. Binance tells them apart."""
+    monkeypatch.setattr(api_fetch, "_VARIANT_LOOKUP", {"BTCUSD": ["BTCUSD", "btcusd"]})
+    for name in ("binance", "bitstamp"):
+        monkeypatch.setitem(exchange_utils.EXCHANGE_CONFIGS, name,
+                            dict(exchange_utils.EXCHANGE_CONFIGS[name], active=True))
+    monkeypatch.setitem(ExchangeURLBuilder._successful_symbols, "binance_BTCUSD", "btcusd")
+    fetcher = api_fetch.DataFetcher()
+
+    assert fetcher._variants_for("bitstamp", "BTCUSD", "1h") == ["BTCUSD"]
+    assert fetcher._variants_for("binance", "BTCUSD", "1h") == ["btcusd", "BTCUSD"]

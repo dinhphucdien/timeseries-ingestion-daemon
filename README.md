@@ -30,8 +30,9 @@ candles.
    TensorBuffer               in-memory accumulator, np.concatenate (C level)
            │
            ▼
-   DatabaseManager            dedup → one F-ordered allocation → columnar write
-           │                  writes serialized per array, parallel across symbols
+   DatabaseManager            dedup, skip candles already stored → one F-ordered
+           │                  allocation → columnar write; writes serialized per
+           │                  array, parallel across symbols
            ▼
    ┌─────────────────────────────────────────────┐
    │  TileDB sparse 2D array, one per symbol     │
@@ -84,6 +85,7 @@ and never again for a derived one.
            │                   maximum/minimum/add.reduceat per group
            │                   open = first of slot, close = last of slot
            │                   no Python loop over candles at any point
+           │                   the last slot of a day / year is cut at the boundary
            ▼
    TensorBuffer → TileDB       written back into the SAME array,
                                under a different timeframe_minutes coordinate
@@ -156,10 +158,14 @@ pin this by pointer identity rather than by inspection, because a stray
 torch is an **optional** dependency (`pip install -e ".[torch]"`); everything
 else in the repo runs on NumPy and SciPy alone.
 
+The custom grid restarts at 00:00 UTC every day (intervals up to 1d) and on 1 January (longer ones), so
+the last slot of a period is shorter by design: a 365-day year ends with a one-day `2d` candle.
+
 ### Daemon cycle
 
-`continuous_fetch` is meant to stay up for weeks, so the loop is built around returning memory and
-never carrying state across a cycle boundary.
+`continuous_fetch` is meant to stay up for weeks. It does not poll. Candles close on a fixed UTC grid, so
+the daemon knows when the next one will exist, sleeps until then, and fetches only the timeframes that
+closed: one request each. Between two closes it sends nothing and reads nothing.
 
 ```
    _tune_malloc()          mallopt: pin mmap/trim thresholds, cap arenas at 4
@@ -170,27 +176,38 @@ never carrying state across a cycle boundary.
            │               and executors are immutable for the run, so the GC
            │               never rescans them again
            ▼
-   ┌───►  fetch pass (phase 1)         symbols × timeframes, one shared event loop
-   │           │
-   │           ▼
-   │      aggregate custom TF          skipped when no new slot needs building
-   │           │
-   │           ▼
-   │      consolidate + vacuum         only if this cycle actually wrote candles;
-   │           │                       holds the flock EXCLUSIVE for its duration
-   │           ▼
-   │      drain TensorBuffer           leftovers never cross into the next cycle
-   │           │
-   │           ▼
-   │      gc.collect() + malloc_trim   hand the heap back to the OS while idle
-   │           │
-   │           ▼
-   │      RSS over ceiling? ──yes──►   flush logs, then os.execv(self)
-   │           │                       libtiledb leaks a little per sparse read and
-   │           no                      it cannot be reclaimed in-process, so the
-   │           ▼                       only honest fix is a clean restart at the
-   └──── sleep(interval)               cycle boundary
+   full pass (once)        every active symbol × timeframe: catch up on downtime,
+           │               backfill to the start date, fill gaps in scan mode
+           ▼
+   ┌───►  closed but not stored yet?   in-memory cache against the clock:
+   │           │        │              no request, no query
+   │           │        └─ nothing ──► sleep until the next close + settle time ──┐
+   │           ▼                                                                  │
+   │      fetch those timeframes       from the newest stored candle onwards      │
+   │           │                                                                  │
+   │           ▼                                                                  │
+   │      aggregate custom TF          only when a slot can actually be built     │
+   │           │                                                                  │
+   │           ▼                                                                  │
+   │      consolidate + vacuum         only if this pass wrote candles;           │
+   │           │                       holds the flock EXCLUSIVE meanwhile        │
+   │           ▼                                                                  │
+   │      gc.collect() + malloc_trim   hand the heap back to the OS while idle    │
+   │           │                                                                  │
+   │           ▼                                                                  │
+   │      RSS over ceiling? ──yes──►   flush logs, then os.execv(self): libtiledb │
+   │           │                       leaks a little per sparse read, which only │
+   │           no                      a fresh process can give back              │
+   │           ▼                                                                  │
+   │      still missing?               exchange late or unreachable:              │
+   │           │                       retry after 2, 4, 8 … seconds              │
+   └───────────┴──────────────────────────────────────────────────────────────────┘
 ```
+
+"Settle time" is how long an exchange needs after a close before it serves the final candle. Measured on
+1-minute candles, Binance has it immediately while Bitstamp drops the candle for three to four seconds
+and then brings it back, so it is a per-exchange setting (`settle_seconds`). A wrong value costs a retry,
+never a wrong candle.
 
 ---
 
@@ -203,10 +220,30 @@ onto the payload — by array index for exchanges that return arrays (Binance), 
 return objects (Bitstamp). `ExchangeFormatter` reads that description and produces the same
 `(N, 6)` float64 array either way.
 
+**No exchange is trusted with the time window.** `start`, `end` and `limit` look universal and are not.
+Bitstamp ignores `start` whenever `end` is present and always fills the page, so a fixed `limit=1000`
+downloads 1000 candles (134 KB) to obtain one new one; other exchanges ignore `end`, treat the bounds as
+exclusive, answer newest-first, or include the candle that is still open. The fetcher therefore asks for a
+tight count, pads the bounds so that both conventions work, and filters the answer itself. The same
+one-candle request is now 3 candles. `tests/test_fetch_window.py` runs it against each behaviour.
+
+**A failed request delays data, it never tears it.** A long catch-up is split into pages fetched in
+parallel. If page 3 of 8 fails for good, pages 4 to 8 are thrown away even though they arrived: the daemon
+resumes after the newest stored candle, so storing them would leave a hole that nothing looks at again.
+Older history is stricter still, all or nothing: a range cut inside a slot would give the custom candle at
+that edge only part of its source. That first failure also stops the queue. Bitstamp was measured to block an address for 15 minutes after
+roughly 10,000 requests, and pushing thousands of queued pages at a blocked endpoint helps nobody.
+
+**A candle is written once.** TileDB keeps every overwritten cell on disk, and consolidation does not
+reclaim them, so re-storing candles that are already there grows the array forever without a single
+visible symptom except slower reads. `_drop_unchanged` compares each batch with what is stored and writes
+only new or revised candles. Consolidation is tiered for the same reason: the default merges every
+fragment into one, which rewrites years of history to add one candle.
+
 **Rate limiting is a leaky bucket, not a semaphore.** `SlidingWindowRateLimiter` hands each request
 an evenly spaced slot rather than letting 80 coroutines fire at once. On HTTP 429 it halves the
-rate and recovers gradually, so the fetcher self-governs against the exchange's real limit instead
-of oscillating between bans and idling.
+rate and recovers gradually, so the fetcher settles around the exchange's real rate instead of
+hammering it.
 
 **Cross-process read/write coordination.** TileDB `vacuum` physically deletes fragment files. A
 reader that opened the array just before a vacuum has a stale fragment list and hits `ENOENT` when
@@ -219,9 +256,15 @@ process cannot leave a stale lock behind.
 with bounded Python state, for two glibc reasons: the dynamic mmap threshold ratchets upward as
 NumPy/TileDB free multi-MB blocks (so later large allocations come from `sbrk` heap and are never
 returned to the OS), and arena count grows with thread count. `continuous_fetch.py` pins both
-thresholds via `mallopt`, caps `M_ARENA_MAX`, and calls `malloc_trim(0)` at the idle point of each
-cycle. It also re-execs itself if RSS crosses a configured ceiling, because libtiledb 0.36.1 leaks
+thresholds via `mallopt`, caps `M_ARENA_MAX`, and calls `malloc_trim(0)` after each fetch pass, while
+idle. It also re-execs itself if RSS crosses a configured ceiling, because libtiledb 0.36.1 leaks
 a small amount per sparse read that cannot be reclaimed in-process.
+
+**A logger that cannot freeze the process.** picologging takes a C++ mutex around every `Handler`
+subclass without releasing the GIL while it waits. Two worker threads logging at the same moment can
+therefore deadlock the whole interpreter: no output, no error, `SIGTERM` ignored. All modules log through
+a minimal sink that is deliberately *not* a `Handler` and only does `SimpleQueue.put`; one listener thread
+writes. The regression test runs in a child process, since a frozen interpreter cannot time itself out.
 
 **Zero-copy is enforced at the boundaries, not just claimed.**
 - Write: TileDB consumes buffers *per column* and needs each one contiguous. Candle arrays arrive
@@ -278,7 +321,7 @@ TSD_DATA_ROOT=/mnt/fast-ssd/candles python -m ingestion.api_fetch
 | Command | What it does |
 |---|---|
 | `python -m ingestion.api_fetch` | One fetch pass: all symbols × timeframes, then aggregate custom timeframes, then consolidate |
-| `python -m ingestion.continuous_fetch` | The daemon — same pass on a loop, with the memory guards and self-restart |
+| `python -m ingestion.continuous_fetch` | The daemon — wakes when a candle closes and fetches just the timeframes that closed, with the memory guards and self-restart |
 | `python -m ingestion.query_data` | Inspect one symbol/timeframe: candle count, min/max, duplicates, gap report |
 | `python -m examples.query_demo` | Read every active symbol back and print block shape / dtype / zero-copy status |
 | `python -m examples.indicators_demo` | Compute the indicator features and print each column's shape and warmup boundary |
@@ -290,11 +333,11 @@ Everything is JSON/YAML; no code change is needed to add a symbol, a timeframe o
 
 | File | Controls |
 |---|---|
-| `ingestion/config/exchange_configs.json` | Exchange adapters: URL, params, response mapping, rate limit, concurrency, 429 backoff |
+| `ingestion/config/exchange_configs.json` | Exchange adapters: URL, params (`{symbol}` `{timeframe}` `{start}` `{end}` `{limit}` placeholders), response mapping, rate limit, concurrency, 429 backoff, `settle_seconds`, optional `max_limit` page size |
 | `ingestion/config/symbols_config.json` | Which markets / categories / symbols are active, and each symbol's per-exchange ticker variants |
 | `ingestion/config/all_timeframes.json` | Standard timeframes, plus custom timeframes and which base timeframe each aggregates from |
 | `ingestion/config/historical_data_config.json` | Start date, `fetch_all` mode, missing-timestamp scan, fetch/write concurrency, write rate cap |
-| `ingestion/config/continuous_fetch_mode.json` | Daemon loop intervals and the RSS ceiling that triggers a restart |
+| `ingestion/config/continuous_fetch_mode.json` | Longest retry back-off when an exchange is late, and the RSS ceiling that triggers a restart |
 | `get_data/config/query_config.yaml` | Read side: query the full history or from a date, and reader thread count |
 | `indicators/config/indicators_config.yaml` | Indicator parameters: EMA lengths, MACD periods, RSI length, Bollinger length and multiplier |
 | `indicators/config/compute_config.yaml` | Feature block output dtype |
@@ -307,7 +350,7 @@ the symbol itself are all active.
 ```
 ingestion/                  fetch + storage
   api_fetch.py              async fetch orchestration, TensorBuffer, rate limiting
-  continuous_fetch.py       daemon loop, glibc allocator tuning, self-restart
+  continuous_fetch.py       candle-close daemon, glibc allocator tuning, self-restart
   database.py               TileDB schema, batch writes, consolidate/vacuum
   exchange_utils.py         config-driven URL building and response parsing
   calculate_tf_and_custom_tf.py   timeframe maths + vectorized custom-TF aggregation
@@ -343,7 +386,7 @@ exchange payloads, so they need neither network access nor an existing database.
 
 CI runs the suite on every push against a **base install only** — no torch, no PySide6 — which
 keeps the optional dependencies honestly optional: the torch hand-off test skips rather than
-fails. A clean checkout gives 118 passed, 1 skipped; with `[torch]` installed, 130 passed.
+fails. A clean checkout gives 198 passed, 1 skipped; with `[torch]` installed, 210 passed.
 
 ## License
 

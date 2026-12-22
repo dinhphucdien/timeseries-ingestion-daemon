@@ -126,6 +126,23 @@ class Calculate_Tf_And_CustomTF:
         out[out] = values[out] <= cmax[ii]
         return out
 
+    @staticmethod
+    def _slot_ends(slot_starts: np.ndarray, target_minutes: int) -> np.ndarray:
+        """
+        Real close time of each custom slot. The grid restarts at 00:00 UTC every day (TF <= 1d) and at
+        00:00 on 1 January (TF > 1d), so the last slot of a period is truncated BY DESIGN and closes at that
+        boundary, earlier than start + interval. Using start + interval would let a live run hold the
+        truncated candle back and then absorb candles of the next period into it (a full rebuild hides
+        this, because the next period's slot already exists to claim them).
+        """
+        if target_minutes <= 1440:
+            open_ms = _DAILY_OPEN_SECONDS * _MS_PER_SEC
+            period_end = ((slot_starts - open_ms) // _MS_PER_DAY + 1) * _MS_PER_DAY + open_ms
+        else:
+            year = slot_starts.astype('datetime64[ms]').astype('datetime64[Y]')
+            period_end = (year + 1).astype('datetime64[ms]').astype(np.int64)
+        return np.minimum(slot_starts + np.int64(target_minutes) * _MS_PER_MIN, period_end)
+
     def _generate_expected_slot_starts(
         self,
         target_timeframe: str,
@@ -337,7 +354,7 @@ class Calculate_Tf_And_CustomTF:
         if len(slot_starts) == 0:
             return _EMPTY_CANDLES
 
-        slot_ends = slot_starts + interval_ms
+        slot_ends = self._slot_ends(slot_starts, target_minutes)
 
         # ── Filter slots: s_end <= last_close_ms — vectorized ─────────────────
         valid_slot_mask = slot_ends <= last_close_ms

@@ -27,7 +27,7 @@ _TS_SECONDS_THRESHOLD = 10_000_000_000
 
 # ── Pre-build the variant lookup once when the module loads ──────────────────
 # Structure: {symbol_upper: [variant1, variant2, ...]} — active variants only.
-# Avoid three nested Python loops on every _find_exchange_symbol call.
+# Avoid three nested Python loops whenever a symbol's variants are looked up.
 def _build_variant_lookup() -> dict[str, list[str]]:
     lookup: dict[str, list[str]] = {}
     for market_data in SYMBOLS_CONFIG["market"].values():
@@ -78,6 +78,32 @@ _EXCHANGE_TS_FORMAT: dict[str, str] = {
 _EXCHANGE_TS_MULTIPLIER: dict[str, int] = {
     name: _EXCHANGE_FORMAT[name].get("timestamp_multiplier", 1)
     for name in EXCHANGE_CONFIGS
+}
+
+# Request-window parameters per exchange: the names it uses for start / end / CANDLE COUNT, plus the
+# most candles it serves per request. Exchanges name these freely (limit, size, countback...), so they
+# are recognised by their placeholder in exchange_configs.json. A parameter the exchange does not have
+# is None: callers never rely on start/end/limit being honoured, they filter the response themselves.
+def _param_key(params_cfg: dict, placeholder: str) -> str | None:
+    return next((k for k, v in params_cfg.items() if v.get("value") == placeholder), None)
+
+_EXCHANGE_WINDOW_KEYS: dict[str, tuple[str | None, str | None, str | None]] = {
+    name: (
+        _param_key(fmt.get("params", {}), "{start}"),
+        _param_key(fmt.get("params", {}), "{end}"),
+        _param_key(fmt.get("params", {}), "{limit}") or ("limit" if "limit" in fmt.get("params", {}) else None),
+    )
+    for name, fmt in _EXCHANGE_FORMAT.items()
+}
+_EXCHANGE_MAX_LIMIT: dict[str, int] = {
+    name: int(cfg.get("max_limit") or _EXCHANGE_FORMAT[name].get("params", {}).get("limit", {}).get("value") or 1000)
+    for name, cfg in EXCHANGE_CONFIGS.items()
+}
+# Seconds an exchange needs after a candle closes before it serves the FINAL candle (measured: Binance
+# ~0s, Bitstamp 3-4s). Too low is never wrong, it only costs a few extra retries.
+_DEFAULT_SETTLE_SECONDS = 5
+_EXCHANGE_SETTLE_MS: dict[str, int] = {
+    name: int(cfg.get("settle_seconds", _DEFAULT_SETTLE_SECONDS) * 1000) for name, cfg in EXCHANGE_CONFIGS.items()
 }
 
 # ── Required candle fields ─────────────────────────────────────────────────────
@@ -156,13 +182,15 @@ class ExchangeFormatter:
         """
         Parse array-type response (Binance style).
         Fast path: np.array(data, float64) — C-level bulk coercion, zero Python eval loop.
-        Fallback: row-by-row cho malformed data (rare).
+        Fallback: row by row for malformed data (rare).
         """
-        if not isinstance(data, list) or len(data) == 0:
+        if isinstance(data, list) and len(data) == 0:      # A normal answer: no candles in this window.
+            return np.empty((0, 6), dtype=np.float64)
+        if not isinstance(data, list):
             if isinstance(data, dict) and ('code' in data or 'msg' in data):
                 logger.error(f"{exchange} returned an API error: code={data.get('code')} msg={data.get('msg')}")
             else:
-                logger.error(f"Response from {exchange} is not a list or is empty: {repr(data)[:300]}")
+                logger.error(f"Response from {exchange} is not a list: {repr(data)[:300]}")
             return np.empty((0, 6), dtype=np.float64)
 
         mapping    = fmt.get('mapping', {})
@@ -229,7 +257,7 @@ class ExchangeFormatter:
         """
         Parse object-type response (Bitstamp style).
         Navigate data_path and build an np.ndarray (N,6) float64 directly.
-        operator.itemgetter (C-level) cho OHLC+ts; np.fromiter cho volume.
+        operator.itemgetter (C-level) for OHLC+ts; np.fromiter for volume.
         """
         # Navigate data_path
         items = data
@@ -314,7 +342,7 @@ class ExchangeURLBuilder:
         limit:    int = 1000,
     ) -> tuple[str, dict]:
         """
-        Build the URL and params for one request.
+        Build the URL and params for one request. `symbol` is the ticker variant sent VERBATIM (callers try variants).
         Calculate interval_ms from limit * timeframe_seconds so the request does not exceed the candle limit.
         """
         exchange_config = EXCHANGE_CONFIGS.get(exchange, {})
@@ -341,33 +369,10 @@ class ExchangeURLBuilder:
 
         logger.debug(f"{exchange}: start_ts={adjusted_start}, end_ts={adjusted_end}")
 
-        exchange_symbol = ExchangeURLBuilder._find_exchange_symbol(exchange, symbol)
         return ExchangeURLBuilder._build_request(
-            exchange, exchange_config, exchange_symbol,
+            exchange, exchange_config, symbol,
             timeframe, adjusted_start, adjusted_end, limit
         )
-
-    @staticmethod
-    def _find_exchange_symbol(exchange: str, symbol: str) -> str:
-        """
-        Find the correct variant for the exchange — O(1) lookup in _VARIANT_LOOKUP.
-        Cache the successfully used result in _successful_symbols.
-        """
-        cache_key = f"{exchange}_{symbol}"
-        cached    = ExchangeURLBuilder._successful_symbols.get(cache_key)
-        if cached:
-            logger.debug(f"Using cached symbol for {exchange}: {cached}")
-            return cached
-
-        # O(1) lookup instead of three nested loops.
-        variants = _VARIANT_LOOKUP.get(symbol.upper(), [])
-        if not variants:
-            logger.warning(f"No variants found for {symbol}; using the original symbol")
-            return symbol
-
-        logger.debug(f"Found {len(variants)} variants for {symbol}: {variants}")
-        logger.debug(f"Using preferred variant for {exchange}: {variants[0]}")
-        return variants[0]
 
     @staticmethod
     def _build_request(

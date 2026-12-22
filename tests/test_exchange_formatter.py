@@ -4,10 +4,13 @@ Two exchanges are shaped very differently (Binance returns a list of arrays with
 string numbers; Bitstamp returns a nested object with second-resolution
 timestamps) and both must come out as the same ``(N, 6)`` float64 array.
 """
+from types import SimpleNamespace
+
 import orjson
 import numpy as np
 import pytest
 
+import ingestion.exchange_utils as exchange_utils
 from ingestion.exchange_utils import ExchangeFormatter
 
 # Real-shaped Binance kline rows: [openTime, o, h, l, c, v, closeTime, ...].
@@ -86,6 +89,15 @@ def test_bad_payloads_return_empty_instead_of_raising(raw, exchange):
     out = ExchangeFormatter.parse_response(raw, exchange)
     assert out.shape == (0, 6)
     assert out.dtype == np.float64
+
+
+def test_an_empty_list_is_an_answer_not_an_error(monkeypatch):
+    """"No candles in this window" is a normal reply; logging it as an error would bury
+    the real ones in a daemon that runs for weeks."""
+    errors = []
+    monkeypatch.setattr(exchange_utils, "logger", SimpleNamespace(error=errors.append))
+    assert ExchangeFormatter.parse_response(b"[]", "binance").shape == (0, 6)
+    assert errors == []
 
 
 def test_object_response_skips_items_missing_required_fields():
